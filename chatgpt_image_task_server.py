@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
 import httpx
 import uvicorn
@@ -40,8 +40,8 @@ CALLBACK_TIMEOUT = 4 * 60
 DEFAULT_CALLBACK_URL = "https://ixspy.com/api/gemini/receive-result"
 # DEFAULT_CALLBACK_URL = ""
 
-UPSTREAM_BASE_URL = "http://127.0.0.1:8080/v1"
-# UPSTREAM_BASE_URL = "http://152.53.127.53:8080/v1"
+# UPSTREAM_BASE_URL = "http://127.0.0.1:8080/v1"
+UPSTREAM_BASE_URL = "http://152.53.127.53:8080/v1"
 UPSTREAM_API_KEY = "sk-e0db58439e138c9a5c823c3d58ad80c0ca122b155e8607ad0cd2d40283639e2b"
 # UPSTREAM_BASE_URL = "http://192.168.7.163:8090/v1"
 # UPSTREAM_API_KEY = "sk-458e3b43a4d1fdd329951bb62d812c91aaf77e3b8bc262c051f177d3d6ebe5ef"
@@ -74,6 +74,7 @@ class CreateTaskBody(BaseModel):
     model: str = "gpt-image-2"
     callback_url: Optional[str] = None
     source: Optional[str] = "chatgpt_image"
+    upload_cloud: Literal["aliyuncs", "idrivee2"] = "idrivee2"
 
 
 class TaskRequest(BaseModel):
@@ -89,6 +90,7 @@ class TaskRequest(BaseModel):
     size: Optional[str] = None
     output_format: Optional[str] = "png"
     quality: Optional[str] = "auto"
+    upload_cloud: Literal["aliyuncs", "idrivee2"] = "idrivee2"
 
 
 def _task_file(directory: Path, task_id: str) -> Path:
@@ -247,8 +249,9 @@ def _get_image_mime(image_data: bytes) -> str:
     return "image/png"
 
 
-def _upload_to_s3(file_path: str, object_name: str) -> Optional[str]:
-    for provider in S3_PROVIDERS:
+def _upload_to_s3(file_path: str, object_name: str, upload_cloud: str = "idrivee2") -> Optional[str]:
+    providers = sorted(S3_PROVIDERS, key=lambda provider: provider.get("name") != upload_cloud)
+    for provider in providers:
         if not all([
             provider.get("access_key_id"),
             provider.get("secret_access_key"),
@@ -578,7 +581,7 @@ def _save_task_file_from_result(task_id: str, payload: Dict[str, Any], result: D
             f.write(image_data)
 
         object_name = f"ai/img/task_results/{date_folder}/{task_id}{str(time.time())}{ext}"
-        cdn_url = _upload_to_s3(temp_path, object_name)
+        cdn_url = _upload_to_s3(temp_path, object_name, upload_cloud=payload.get("upload_cloud", "idrivee2"))
 
         return {
             "task_id": task_id,
@@ -753,6 +756,7 @@ async def send_task(request: TaskRequest) -> Dict[str, Any]:
         "size": request.size,
         "output_format": request.output_format or "png",
         "quality": request.quality or "auto",
+        "upload_cloud": request.upload_cloud,
         "updated_at": int(time.time()),
     }
 
