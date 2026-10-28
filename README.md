@@ -1,5 +1,7 @@
 # gemini-tools [![Build Status](https://travis-ci.org/arq5x/gemini.png?branch=master)](https://travis-ci.org/arq5x/gemini)
 
+云存储上传支持 `upload_cloud` 和 `upload_cloud_proxy`，用法与部署依赖见 [上传代理说明](docs/upload-cloud-proxy.md)。
+
 ## 下载git
 
 ```bash

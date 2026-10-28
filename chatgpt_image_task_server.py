@@ -16,6 +16,7 @@ import boto3
 from botocore.client import Config
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+from upload_cloud_proxy import UploadCloudProxyValue, configure_socks_upload, proxy_settings, upload_proxies
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -75,6 +76,7 @@ class CreateTaskBody(BaseModel):
     callback_url: Optional[str] = None
     source: Optional[str] = "chatgpt_image"
     upload_cloud: Literal["aliyuncs", "idrivee2"] = "idrivee2"
+    upload_cloud_proxy: UploadCloudProxyValue = None
 
 
 class TaskRequest(BaseModel):
@@ -91,6 +93,7 @@ class TaskRequest(BaseModel):
     output_format: Optional[str] = "png"
     quality: Optional[str] = "auto"
     upload_cloud: Literal["aliyuncs", "idrivee2"] = "idrivee2"
+    upload_cloud_proxy: UploadCloudProxyValue = None
 
 
 def _task_file(directory: Path, task_id: str) -> Path:
@@ -249,7 +252,7 @@ def _get_image_mime(image_data: bytes) -> str:
     return "image/png"
 
 
-def _upload_to_s3(file_path: str, object_name: str, upload_cloud: str = "idrivee2") -> Optional[str]:
+def _upload_to_s3(file_path: str, object_name: str, upload_cloud: str = "idrivee2", upload_cloud_proxy=None) -> Optional[str]:
     providers = sorted(S3_PROVIDERS, key=lambda provider: provider.get("name") != upload_cloud)
     for provider in providers:
         if not all([
@@ -264,8 +267,10 @@ def _upload_to_s3(file_path: str, object_name: str, upload_cloud: str = "idrivee
         endpoint_url = provider["endpoint_url"]
         is_aliyun = "aliyuncs.com" in endpoint_url
         try:
+            proxies = upload_proxies(provider, upload_cloud_proxy)
             config_options = {
                 "s3": {"addressing_style": "virtual" if is_aliyun else "path"},
+                "proxies": proxies,
             }
             if is_aliyun:
                 config_options["request_checksum_calculation"] = "when_required"
@@ -278,6 +283,7 @@ def _upload_to_s3(file_path: str, object_name: str, upload_cloud: str = "idrivee
                 verify=False,
                 config=Config(**config_options),
             )
+            s3_client = configure_socks_upload(s3_client, proxies)
             s3_client.upload_file(file_path, provider["bucket_name"], object_name)
             return f"{provider['public_base_url'].rstrip('/')}/{object_name.lstrip('/')}"
         except Exception:
@@ -581,7 +587,11 @@ def _save_task_file_from_result(task_id: str, payload: Dict[str, Any], result: D
             f.write(image_data)
 
         object_name = f"ai/img/task_results/{date_folder}/{task_id}{str(time.time())}{ext}"
-        cdn_url = _upload_to_s3(temp_path, object_name, upload_cloud=payload.get("upload_cloud", "idrivee2"))
+        cdn_url = _upload_to_s3(
+            temp_path, object_name,
+            upload_cloud=payload.get("upload_cloud", "idrivee2"),
+            upload_cloud_proxy=payload.get("upload_cloud_proxy"),
+        )
 
         return {
             "task_id": task_id,
@@ -684,6 +694,7 @@ def create_task(body: CreateTaskBody) -> Dict[str, Any]:
 
     task_id = f"img_{uuid.uuid4().hex[:16]}"
     payload = body.dict()
+    payload["upload_cloud_proxy"] = proxy_settings(body.upload_cloud_proxy)
     payload["model"] = _normalize_image_model(body.model)
     payload["task_id"] = task_id
     payload["created_at"] = int(time.time())
@@ -708,7 +719,9 @@ def create_task(body: CreateTaskBody) -> Dict[str, Any]:
 def get_task_status(task_id: str) -> Dict[str, Any]:
     running_path = _task_file(RUNNING_DIR, task_id)
     if running_path.exists():
-        return {"status": "processing", "result": _read_json(running_path)}
+        payload = _read_json(running_path)
+        payload.pop("upload_cloud_proxy", None)
+        return {"status": "processing", "result": payload}
 
     result_path = _find_file_path(RESULTS_DIR, task_id)
     if result_path:
@@ -757,6 +770,7 @@ async def send_task(request: TaskRequest) -> Dict[str, Any]:
         "output_format": request.output_format or "png",
         "quality": request.quality or "auto",
         "upload_cloud": request.upload_cloud,
+        "upload_cloud_proxy": proxy_settings(request.upload_cloud_proxy),
         "updated_at": int(time.time()),
     }
 

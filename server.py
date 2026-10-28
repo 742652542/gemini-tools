@@ -25,6 +25,7 @@ from botocore.client import Config
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.requests import Request
+from upload_cloud_proxy import UploadCloudProxyValue, configure_socks_upload, proxy_settings, upload_proxies
 
 # pip install fastapi uvicorn pydantic httpx boto3
 # pip install "uvicorn[standard]" fastapi
@@ -115,9 +116,11 @@ def get_s3_client_options(s3_settings: Optional[dict] = None, timeout_seconds: i
     }
 
 
-def create_s3_client(provider: dict, timeout_seconds: int):
+def create_s3_client(provider: dict, timeout_seconds: int, upload_cloud_proxy=None):
     client_options = get_s3_client_options(provider, timeout_seconds)
-    return boto3.client(
+    proxies = upload_proxies(provider, upload_cloud_proxy)
+    client_options['config'] = client_options['config'].merge(Config(proxies=proxies))
+    client = boto3.client(
         's3',
         aws_access_key_id=provider.get('access_key_id'),
         aws_secret_access_key=provider.get('secret_access_key'),
@@ -126,6 +129,7 @@ def create_s3_client(provider: dict, timeout_seconds: int):
         verify=client_options['verify'],
         config=client_options['config']
     )
+    return configure_socks_upload(client, proxies)
 
 
 def upload_file_with_timeout(s3_client, file_path: str, bucket_name: str, object_name: str, timeout_seconds: int):
@@ -312,6 +316,7 @@ class TaskRequest(BaseModel):
     targetRatio: Optional[str] = None
     client_id: Optional[str] = None
     upload_cloud: Literal["aliyuncs", "idrivee2"] = "idrivee2"
+    upload_cloud_proxy: UploadCloudProxyValue = None
 
 
 class MediaFetchError(Exception):
@@ -408,7 +413,7 @@ def get_image_extension(image_data: bytes) -> str:
         return '.webp'
     return '.png'  # 默认降级为 png
 
-def upload_to_s3(file_path: str, object_name: str, action: str = "generate_image", upload_cloud: str = "idrivee2") -> Optional[str]:
+def upload_to_s3(file_path: str, object_name: str, action: str = "generate_image", upload_cloud: str = "idrivee2", upload_cloud_proxy=None) -> Optional[str]:
     """Upload a file to an S3 bucket and return the public URL."""
     providers = get_s3_provider_configs()
     providers = sorted(providers, key=lambda provider: provider.get("name") != upload_cloud)
@@ -429,7 +434,7 @@ def upload_to_s3(file_path: str, object_name: str, action: str = "generate_image
             continue
 
         try:
-            s3_client = create_s3_client(provider, timeout_seconds)
+            s3_client = create_s3_client(provider, timeout_seconds, upload_cloud_proxy=upload_cloud_proxy)
             upload_file_with_timeout(s3_client, file_path, provider['bucket_name'], object_name, timeout_seconds)
             public_url = build_public_url(object_name, provider)
             if not public_url:
@@ -525,26 +530,34 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 # === 辅助函数：排队逻辑 (Wait 目录保持不变) ===
-def save_task_upload_cloud(task_id: str, upload_cloud: str):
+def save_task_upload_cloud(task_id: str, upload_cloud: str, upload_cloud_proxy=None):
     validate_identifier(task_id)
     date_folder = datetime.now().strftime("%Y-%m-%d")
     directory = safe_path(FILES_DIR, date_folder, "upload_options")
     os.makedirs(directory, exist_ok=True)
     with open(safe_path(directory, f"{task_id}.json"), "w", encoding="utf-8") as f:
-        json.dump({"upload_cloud": upload_cloud}, f)
+        json.dump({"upload_cloud": upload_cloud, "upload_cloud_proxy": proxy_settings(upload_cloud_proxy)}, f)
 
 
-def get_task_upload_cloud(task_id: str) -> str:
+def get_task_upload_options(task_id: str) -> dict:
     validate_identifier(task_id)
     for days_ago in range(2):
         date_folder = (datetime.now() - timedelta(days=days_ago)).strftime("%Y-%m-%d")
         path = safe_path(FILES_DIR, date_folder, "upload_options", f"{task_id}.json")
         try:
             with open(path, encoding="utf-8") as f:
-                return json.load(f)["upload_cloud"]
+                settings = json.load(f)
+                return {
+                    "upload_cloud": settings.get("upload_cloud", "idrivee2"),
+                    "upload_cloud_proxy": settings.get("upload_cloud_proxy"),
+                }
         except FileNotFoundError:
             continue
-    return "idrivee2"
+    return {"upload_cloud": "idrivee2", "upload_cloud_proxy": None}
+
+
+def get_task_upload_cloud(task_id: str) -> str:
+    return get_task_upload_options(task_id)["upload_cloud"]
 
 
 def get_waiting_count():
@@ -681,7 +694,7 @@ def save_task_result(task_id: str, client_id: str, data: dict):
 
                     # B. 直接上传原图，不执行 process_gemini_watermark
                     object_name = f"ai/img/task_results/{date_folder}/{task_id+str(datetime.now().timestamp())}{ext}"
-                    cdn_url = upload_to_s3(temp_file_path, object_name, action="generate_image", upload_cloud=get_task_upload_cloud(task_id))
+                    cdn_url = upload_to_s3(temp_file_path, object_name, action="generate_image", **get_task_upload_options(task_id))
                     if cdn_url:
                         cdn_urls.append(cdn_url)
                         print(f"Image {task_id+str(idx)} processed and uploaded successfully.")
@@ -741,7 +754,7 @@ def save_task_file(task_id: str, data: dict):
         # 暂时跳过视频去水印，图片和视频均直接上传原文件。
         
         object_name = f"ai/img/task_results/{date_folder}/{task_id}{str(datetime.now().timestamp())}{file_extension}"        
-        cdn_url = upload_to_s3(upload_file_path, object_name, action=action, upload_cloud=get_task_upload_cloud(task_id))
+        cdn_url = upload_to_s3(upload_file_path, object_name, action=action, **get_task_upload_options(task_id))
 
     # 更新或创建要保存的 result_data
     result_data = data
@@ -881,7 +894,7 @@ async def send_task(request: TaskRequest):
         return {"status": "error", "message": "无效的操作"}     
 
     task_payload["upload_cloud"] = request.upload_cloud
-    save_task_upload_cloud(task_id, request.upload_cloud)
+    save_task_upload_cloud(task_id, request.upload_cloud, request.upload_cloud_proxy)
     target_client = manager.get_idle_client(request.client_id)
 
     if target_client:
