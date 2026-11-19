@@ -72,7 +72,7 @@ class CreateTaskBody(BaseModel):
     image: Optional[Any] = None
     output_format: str = "png"
     quality: str = "auto"
-    model: str = "gpt-image-2"
+    model: str = "gpt-image-2.6-flare"
     callback_url: Optional[str] = None
     source: Optional[str] = "chatgpt_image"
     upload_cloud: Literal["aliyuncs", "idrivee2"] = "idrivee2"
@@ -83,7 +83,7 @@ class TaskRequest(BaseModel):
     action: str = "generate_image"
     prompt: str
     source: str = "gemini"
-    model: str = "gpt-image-2"
+    model: str = "gpt-image-2.6-flare"
     image: Optional[Any] = None
     client_id: Optional[str] = None
     url_id: Optional[str] = None
@@ -280,7 +280,7 @@ def _upload_to_s3(file_path: str, object_name: str, upload_cloud: str = "idrivee
                 aws_secret_access_key=provider["secret_access_key"],
                 endpoint_url=endpoint_url,
                 region_name="cn-hangzhou" if is_aliyun else "ap-southeast-1",
-                verify=False,
+                # verify=False,
                 config=Config(**config_options),
             )
             s3_client = configure_socks_upload(s3_client, proxies)
@@ -339,18 +339,8 @@ def _sanitize_size(size: Any, ratios: Any) -> str:
     return _resolve_size_by_ratios(ratios)
 
 
-ALLOWED_IMAGE_MODELS = {
-    "gpt-image-2",
-    "gpt-image-2.5-flare",
-    "gpt-image-2.5-sunburst",
-}
-
-
 def _normalize_image_model(model: Any) -> str:
-    value = str(model or "").strip().lower()
-    if value in ALLOWED_IMAGE_MODELS:
-        return value
-    return "gpt-image-2"
+    return str(model or "").strip() or "gpt-image-2.6-flare"
 
 
 def _run_generate_image(task_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:

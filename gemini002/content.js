@@ -1028,7 +1028,7 @@ function isVisibleElement(element) {
 function getModeMenuItems() {
     return Array.from(document.querySelectorAll([
         '.mat-mdc-menu-content button',
-        '.cdk-overlay-pane gem-menu-item[role="menuitem"]',
+        '.cdk-overlay-pane gem-menu-item[role^="menuitem"]',
         '.cdk-overlay-pane [data-test-id^="bard-mode-option-"]',
         '.cdk-overlay-pane [data-mode-id]'
     ].join(','))).filter(isVisibleElement);
@@ -1136,8 +1136,9 @@ async function selectGeminiVideoAspectRatio(targetRatio = "16:9", options = {}) 
 }
 
 async function selectGeminiModel(action, modelName, options = {}) {
-    const { allowFallback = true, strict = false } = options;
+    const { allowFallback = true, strict = false, modelAliases = [] } = options;
     const targetModel = (modelName && modelName.trim() !== '') ? modelName.trim() : "Pro";
+    const modelLabels = [targetModel, ...modelAliases];
     const modeBtnSelectors = [
         'div[aria-label*="打开模式选择器"]',
         'button[aria-label*="打开模式选择器"]',
@@ -1170,7 +1171,7 @@ async function selectGeminiModel(action, modelName, options = {}) {
         .match(/当前模式为[“"]([^”"]+)[”"]/)?.[1];
     const currentModel = (currentModelLabel?.textContent || currentModelFromAria || '')
         .replace(/\s+/g, ' ').trim();
-    if (currentModel === targetModel) {
+    if (modelLabels.includes(currentModel)) {
         console.log(`🚀 [5/5] 当前已是 ${targetModel} 模式`);
         return true;
     }
@@ -1184,7 +1185,7 @@ async function selectGeminiModel(action, modelName, options = {}) {
 
     for (const item of menuItems) {
         const itemText = getMenuItemText(item);
-        if (!itemText || !itemText.includes(targetModel)) continue;
+        if (!modelLabels.some(label => itemText.includes(label))) continue;
 
         if (hasModelLimit(item, itemText)) {
             console.warn(`⚠️ [5/5] ${targetModel} 模式用量限额/数量上限`);
@@ -1215,6 +1216,10 @@ async function selectGeminiModel(action, modelName, options = {}) {
     }
 
     if (!allowFallback && !foundTargetBtn) {
+        if (modeBtn.getAttribute('aria-expanded') === 'true' || menuItems.length > 0) {
+            const backdrop = document.querySelector('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing');
+            (backdrop || modeBtn).click();
+        }
         const reason = quantityLimitReached ? "该模型数量上限" : "未找到指定的模型";
         if (strict) {
             console.warn(`⚠️ 模式选择失败: ${targetModel} (${reason})`);
@@ -1277,11 +1282,21 @@ async function createNewChat(action, modelName, targetRatio = "9:16") {
     }
 }
 
-async function prepareGeminiImagePreload(modelName = "Pro") {
-    console.log(`🖼️ 预加载 Gemini 图片模式 (模型: ${modelName || 'Pro'})`);
+async function prepareGeminiImagePreload() {
+    console.log("🖼️ 预加载 Gemini 图片模式 (尝试选择 Neon)");
     const toolReady = await selectGeminiGenerationTool("generate_image", { strict: true });
-    const modelReady = await selectGeminiModel("generate_image", modelName, { allowFallback: false, strict: true });
-    return { success: !!(toolReady && modelReady) };
+    if (toolReady) {
+        try {
+            await selectGeminiModel("generate_image", "Neon", {
+                allowFallback: false,
+                strict: true,
+                modelAliases: ["4 Neon", "Deeper analysis"]
+            });
+        } catch (err) {
+            console.warn("⚠️ 预加载时尝试选择 Neon 失败:", err);
+        }
+    }
+    return { success: !!toolReady };
 }
 
 // ==========================================
@@ -1538,10 +1553,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 
     if (request.action === "prepare_gemini_image_preload") {
-        console.log("🖼️ [Content] 收到 Gemini 图片预加载请求, 模型:", request.task_model);
+        console.log("🖼️ [Content] 收到 Gemini 图片预加载请求");
         (async () => {
             try {
-                const result = await prepareGeminiImagePreload(request.task_model || "Pro");
+                const result = await prepareGeminiImagePreload();
                 sendResponse(result || { success: true });
             } catch (err) {
                 console.error("❌ Gemini 图片预加载失败:", err);

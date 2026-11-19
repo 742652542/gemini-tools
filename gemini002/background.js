@@ -12,7 +12,6 @@ let reconnectTimer = null;
 let isConnecting = false;
 let preloadTabId = null;
 let preloadState = "idle";
-let preloadModel = null;
 let preloadRestoreTimer = null;
 let preloadLoadListener = null;
 let preloadPrepareTimer = null;
@@ -25,7 +24,6 @@ let preloadHealthCheckInFlight = false;
 let preloadConsecutiveFailures = 0;
 const ENABLE_PRELOAD = !DEBUG_STATUS;
 const ENABLE_USAGE_POLLING = !DEBUG_STATUS;
-const PRELOAD_MODEL = "Pro";
 const PRELOAD_PREPARE_TIMEOUT = 20000;
 const PRELOAD_MAX_CONSECUTIVE_FAILURES = 3;
 const TAB_HEALTH_CHECK_INTERVAL = 5000;
@@ -601,7 +599,6 @@ function clearPreloadState() {
     clearPreloadRuntime();
     preloadTabId = null;
     preloadState = "idle";
-    preloadModel = null;
     preloadPrepareStarted = false;
     preloadReadyAt = 0;
     preloadHealthCheckFailures = 0;
@@ -612,7 +609,6 @@ function detachPreloadTab(nextState = "idle") {
     const tabId = preloadTabId;
     clearPreloadRuntime();
     preloadTabId = null;
-    preloadModel = null;
     preloadState = nextState;
     preloadPrepareStarted = false;
     preloadReadyAt = 0;
@@ -671,7 +667,7 @@ function restorePreloadAfterTaskSuccess() {
 function canReusePreloadForTask(task) {
     if (!ENABLE_PRELOAD) return false;
 
-    return isGeminiImageTask(task) && preloadState === "ready" && preloadModel === PRELOAD_MODEL && !!preloadTabId;
+    return isGeminiImageTask(task) && preloadState === "ready" && !!preloadTabId;
 }
 
 function startPreloadPrepare(attemptId, attemptTabId, loadListener) {
@@ -692,7 +688,6 @@ function startPreloadPrepare(attemptId, attemptTabId, loadListener) {
             if (response && response.success === true) {
                 preloadConsecutiveFailures = 0;
                 preloadState = "ready";
-                preloadModel = PRELOAD_MODEL;
                 preloadReadyAt = Date.now();
                 preloadHealthCheckFailures = 0;
                 preloadHealthCheckInFlight = false;
