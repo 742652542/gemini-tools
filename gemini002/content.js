@@ -1115,6 +1115,48 @@ async function waitForModeMenuItems(timeoutMs = 5000) {
     return [];
 }
 
+async function waitForGeminiPopupItems(trigger) {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+        const menuId = trigger.getAttribute('aria-controls');
+        const menu = menuId && document.getElementById(menuId);
+        const items = menu && Array.from(menu.querySelectorAll('[role^="menuitem"], [role="option"], button')).filter(isVisibleElement);
+        if (items?.length) return items;
+        await new Promise(r => setTimeout(r, 200));
+    }
+    return [];
+}
+
+async function selectGeminiVideoRatioFromPopup(trigger, targetRatio) {
+    const isOpen = trigger.getAttribute('aria-expanded') === 'true';
+    if (trigger.getAttribute('aria-label').includes(targetRatio)) {
+        if (isOpen) trigger.click();
+        console.log(`🚀 视频比例已是 ${targetRatio}`);
+        return true;
+    }
+
+    if (!isOpen) trigger.click();
+    const items = await waitForGeminiPopupItems(trigger);
+    const item = items.find(item => item.getAttribute('role') === 'menuitemradio' &&
+        item.getAttribute('aria-disabled') !== 'true' &&
+        getMenuItemText(item).includes(targetRatio));
+    if (item) {
+        if (item.getAttribute('aria-checked') === 'true') {
+            if (trigger.getAttribute('aria-expanded') === 'true') trigger.click();
+            console.log(`🚀 视频比例已是 ${targetRatio}`);
+            return true;
+        }
+        item.click();
+        console.log(`🚀 视频比例已切换至 ${targetRatio}`);
+        await new Promise(r => setTimeout(r, 500));
+        return true;
+    }
+
+    if (trigger.getAttribute('aria-expanded') === 'true') trigger.click();
+    console.warn(`⚠️ 未找到视频比例 ${targetRatio}`);
+    return false;
+}
+
 async function selectGeminiVideoAspectRatio(targetRatio = "16:9", options = {}) {
     const { strict = false } = options;
     const ratioBtnSelectors = [
@@ -1140,6 +1182,11 @@ async function selectGeminiVideoAspectRatio(targetRatio = "16:9", options = {}) 
     }
 
     if (!ratioBtn) {
+        const popupTrigger = Array.from(document.querySelectorAll(
+            'button[aria-haspopup="menu"][aria-label^="宽高比"], button[aria-haspopup="menu"][aria-label^="Aspect ratio" i]'
+        )).find(isVisibleElement);
+        if (popupTrigger) return selectGeminiVideoRatioFromPopup(popupTrigger, targetRatio);
+
         console.warn("⚠️ 未找到视频比例按钮");
         return strict ? false : false;
     }
@@ -1213,23 +1260,29 @@ async function selectGeminiModel(action, modelName, options = {}) {
     const currentModelLabel = modeBtn.querySelector('.picker-primary-text');
     const currentModelFromAria = (modeBtn.getAttribute('aria-label') || '')
         .match(/当前模式为[“"]([^”"]+)[”"]/)?.[1];
-    const currentModel = (currentModelLabel?.textContent || currentModelFromAria || '')
+    const popupModel = (modeBtn.getAttribute('aria-label') || '')
+        .match(/^(?:已选模型|Selected model)\s*[:：]\s*(.+)$/i)?.[1];
+    const currentModel = (currentModelLabel?.textContent || currentModelFromAria || popupModel || '')
         .replace(/\s+/g, ' ').trim();
     if (modelLabels.includes(currentModel)) {
+        if (popupModel && modeBtn.getAttribute('aria-expanded') === 'true') modeBtn.click();
         console.log(`🚀 [5/5] 当前已是 ${targetModel} 模式`);
         return true;
     }
 
-    modeBtn.click();
-    console.log("🚀 模式选择已点击");
+    if (!popupModel || modeBtn.getAttribute('aria-expanded') !== 'true') {
+        modeBtn.click();
+        console.log("🚀 模式选择已点击");
+    }
 
-    const menuItems = await waitForModeMenuItems();
+    const menuItems = popupModel ? await waitForGeminiPopupItems(modeBtn) : await waitForModeMenuItems();
     let foundTargetBtn = false;
     let quantityLimitReached = false;
 
     for (const item of menuItems) {
         const itemText = getMenuItemText(item);
-        if (!modelLabels.some(label => itemText.includes(label))) continue;
+        const itemLabel = popupModel ? item.getAttribute('aria-label') || '' : '';
+        if (!modelLabels.some(label => itemText.includes(label) || itemLabel.includes(label))) continue;
 
         if (hasModelLimit(item, itemText)) {
             console.warn(`⚠️ [5/5] ${targetModel} 模式用量限额/数量上限`);
@@ -1237,12 +1290,16 @@ async function selectGeminiModel(action, modelName, options = {}) {
             break;
         }
 
+        if (popupModel && (item.disabled || item.getAttribute('aria-disabled') === 'true')) continue;
         const alreadySelected = item.getAttribute('data-active') === 'true' ||
             item.classList.contains('selected') ||
-            item.classList.contains('active');
+            item.classList.contains('active') ||
+            (popupModel && item.getAttribute('aria-checked') === 'true');
 
         if (!alreadySelected) {
             clickMenuItem(item);
+        } else if (popupModel && modeBtn.getAttribute('aria-expanded') === 'true') {
+            modeBtn.click();
         }
 
         console.log(`🚀 [5/5] 已切换至 ${targetModel} 模式`);
@@ -1251,6 +1308,7 @@ async function selectGeminiModel(action, modelName, options = {}) {
     }
 
     if (action === "generate_video" && !foundTargetBtn) {
+        if (popupModel && modeBtn.getAttribute('aria-expanded') === 'true') modeBtn.click();
         const reason = quantityLimitReached ? "该模型数量上限" : "未找到指定的模型";
         console.warn(`⚠️ 视频生成模式选择失败: ${reason}`);
         if (strict) {
