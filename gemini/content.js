@@ -146,9 +146,10 @@ function findModernVideoDownloadButton(block) {
         !button.closest('[aria-disabled="true"], [hidden], [inert]') ? button : null;
 }
 
-function inspectModernVideoState(startTime, previousReplyKeys) {
-    const block = getModernReplyBlocks().reverse()
-        .find(reply => !previousReplyKeys.has(getModernVideoReplyKey(reply)));
+function inspectModernVideoState(startTime, previousReplyKeys, turnId) {
+    const block = turnId
+        ? document.getElementById(turnId)?.querySelector(GEMINI_MODERN_RESPONSE_SELECTOR)
+        : getModernReplyBlocks().reverse().find(reply => !previousReplyKeys.has(getModernVideoReplyKey(reply)));
     if (block?.getAttribute('data-turn-status') !== 'settled') return { status: 'pending' };
 
     const text = getReplyBlockText(block);
@@ -161,11 +162,47 @@ function inspectModernVideoState(startTime, previousReplyKeys) {
     return text && !stillPreparing.test(text) ? { status: 'error', data: text } : { status: 'pending' };
 }
 
+const activeVideoReplyTasks = new Set();
+const VIDEO_BLANK_REFRESH_DELAY_MS = 180000;
+
+function getLatestGeminiVideoTurn() {
+    const turn = document.querySelector('[data-testid="latest-turn-exchange"][id]');
+    return turn?.querySelector('[data-test-id="user-query"]') ? turn : null;
+}
+
+function watchForBlankVideoReply(taskId, previousTurnId, localTest) {
+    const deadlineAt = Date.now() + 900000;
+    let blankSince = null;
+    let blankTurnId;
+    let refreshRequested = false;
+
+    return () => {
+        const turn = getLatestGeminiVideoTurn();
+        const path = window.location.pathname;
+        const isGenerating = document.querySelector('button[aria-label="Stop generating"], button[aria-label="停止生成"]');
+        if (!turn || turn.id === previousTurnId || !/^\/app\/[a-z0-9]+\/?$/i.test(path) ||
+            turn.querySelector(GEMINI_MODERN_RESPONSE_SELECTOR) || isGenerating) {
+            blankSince = null;
+            return;
+        }
+
+        if (blankTurnId !== turn.id) blankSince = null;
+        blankTurnId = turn.id;
+        blankSince ??= Date.now();
+        if (refreshRequested || Date.now() - blankSince < VIDEO_BLANK_REFRESH_DELAY_MS) return;
+
+        refreshRequested = true;
+        chrome.runtime.sendMessage({
+            action: 'refresh_gemini_video_reply', task_id: taskId, path, turnId: turn.id, localTest, deadlineAt
+        }).catch(() => {});
+    };
+}
+
 /**
  * 专门用于等待视频生成完成的函数
  * 因为视频生成需要 5-10 分钟，不能用简单的"停止生成"按钮判定
  */
-function waitForVideoReady(timeoutMs = 900000, previousReplyKeys) { // 默认 15 分钟
+function waitForVideoReady(timeoutMs = 900000, previousReplyKeys, { turnId, checkBlankReply } = {}) { // 默认 15 分钟
     return new Promise((resolve) => {
         console.log(`⏳ [3/5] 开始持续监控视频生成状态 (最长等待 ${timeoutMs/60000} 分钟)...`);
 
@@ -184,7 +221,7 @@ function waitForVideoReady(timeoutMs = 900000, previousReplyKeys) { // 默认 15
 
         const check = () => {
             const result = previousReplyKeys
-                ? inspectModernVideoState(startTime, previousReplyKeys)
+                ? inspectModernVideoState(startTime, previousReplyKeys, turnId)
                 : inspectVideoState(startTime);
 
             if (result.status === 'success') {
@@ -199,6 +236,7 @@ function waitForVideoReady(timeoutMs = 900000, previousReplyKeys) { // 默认 15
                 return;
             }
 
+            checkBlankReply?.();
             if (lastLoggedStatus !== "pending") {
                 console.log("🔄 视频任务仍在等待或生成中...");
                 lastLoggedStatus = "pending";
@@ -1519,68 +1557,82 @@ async function prepareGeminiImagePreload() {
 // 5. 流程编排 (测试入口)
 // ==========================================
 
-async function typeAndSend(text = "根据图片，生成一张有年代感的图片", task_id = 0, image=[], is_continue = false, action = "generate_image", model = "Pro", usePreloadedTab = false, targetRatio = "9:16", { localTest = false } = {}) {
+async function typeAndSend(text = "根据图片，生成一张有年代感的图片", task_id = 0, image=[], is_continue = false, action = "generate_image", model = "Pro", usePreloadedTab = false, targetRatio = "9:16", { localTest = false, resumeVideo } = {}) {
     const log = document.getElementById('status-log');
     if(log) log.innerText = `🚀 任务启动: ${task_id} (${action})`;
     let urlId = null;
     let taskCompletionSent = false;
     let uploadResults = [];
+    let modernImageFlow = false;
+    let waitForNewImage = false;
+    let previousReplies;
+    let previousVideoReplyKeys;
+    let checkBlankReply;
+    if (action === "generate_video") activeVideoReplyTasks.add(task_id);
     try {
-        // ==========================================
-        // 1. 完整流程 (解开注释)
-        // ==========================================
-        // Step 1: 开启上传监听 (确保你注入了 injected.js 并能触发事件)
-        if (usePreloadedTab) {
-            console.log(`1/5 复用预加载页面... [Action: ${action}, Model: ${model}]`);
-            if(log) log.innerText = "1/5 复用预加载页面...";
-            await new Promise(r => setTimeout(r, 1000));
+        if (resumeVideo) {
+            previousVideoReplyKeys = new Set();
+            if (log) log.innerText = "页面已刷新，正在继续等待本轮视频…";
         } else {
-            console.log(`1/5 创建新聊天窗口... [Action: ${action}, Model: ${model}]`);
-            if(log) log.innerText = "1/5 创建新聊天窗口...";
-            const toolSelected = await createNewChat(action, model, targetRatio);
-            if (localTest && !toolSelected) throw new Error("未能选中生成图片工具");
-            await new Promise(r => setTimeout(r, 2000));
+            // ==========================================
+            // 1. 完整流程 (解开注释)
+            // ==========================================
+            // Step 1: 开启上传监听 (确保你注入了 injected.js 并能触发事件)
+            if (usePreloadedTab) {
+                console.log(`1/5 复用预加载页面... [Action: ${action}, Model: ${model}]`);
+                if(log) log.innerText = "1/5 复用预加载页面...";
+                await new Promise(r => setTimeout(r, 1000));
+            } else {
+                console.log(`1/5 创建新聊天窗口... [Action: ${action}, Model: ${model}]`);
+                if(log) log.innerText = "1/5 创建新聊天窗口...";
+                const toolSelected = await createNewChat(action, model, targetRatio);
+                if (localTest && !toolSelected) throw new Error(action === "generate_video" ? "未能选中创作视频工具" : "未能选中生成图片工具");
+                await new Promise(r => setTimeout(r, 2000));
+            }
+
+            // if(!is_continue) {
+            //     console.log("1/5 创建新聊天窗口...");
+            //     if(log) log.innerText = "1/5 创建新聊天窗口...";
+            //     await createNewChat();
+            //     await new Promise(r => setTimeout(r, 2000));
+            // }
+            //查找 aria-label="同意（关闭对话框并同意免责声明）" 的button 并且点击
+
+
+
+            if (image) {
+                uploadResults = await uploadGeminiAttachments(image, log,
+                    localTest ? { timeoutMs: 60000, acceptDisclaimer: false } : {});
+                const failed = uploadResults.find(result => result.status !== 'confirmed');
+                if (failed) throw new Error(failed.error || `附件 ${failed.filename} 上传确认超时`);
+            }
+            // return {status: "success", message: "任务完成"};
+            // Step 5: 发送文字
+            console.log("2/5 正在发送...");
+            if(log) log.innerText = "2/5 正在发送...";
+
+            // 额外缓冲：Gemini 前端渲染缩略图需要时间
+            await new Promise(r => setTimeout(r, 5000));
+            const usesModernComposer = Boolean(document.querySelector('[data-chat-composer-dock] [data-test-id="prompt-input"]'));
+            modernImageFlow = action === "generate_image" && usesModernComposer;
+            if (action === "generate_video" && usesModernComposer) {
+                previousVideoReplyKeys = new Set(getModernReplyBlocks().map(getModernVideoReplyKey));
+                checkBlankReply = watchForBlankVideoReply(task_id, getLatestGeminiVideoTurn()?.id, localTest);
+            }
+            waitForNewImage = action === "generate_image" && (localTest || modernImageFlow);
+            previousReplies = waitForNewImage ? new Set(getImageReplyBlocks(modernImageFlow)) : undefined;
+            await sendPrompt(text);
+            checkBlankReply?.();
+
+            // Step 6: 等待回答
+            console.log(`3/5 等待回答... [Action: ${action}]`);
+            if(log) log.innerText = "3/5 等待回答...";
+
+            // 缓冲：让 Stop 按钮先出现
+            await new Promise(r => setTimeout(r, 3000));
+
         }
-        
-        // if(!is_continue) {
-        //     console.log("1/5 创建新聊天窗口...");
-        //     if(log) log.innerText = "1/5 创建新聊天窗口...";
-        //     await createNewChat();
-        //     await new Promise(r => setTimeout(r, 2000));
-        // }
-        //查找 aria-label="同意（关闭对话框并同意免责声明）" 的button 并且点击
 
-
-       
-        if (image) {
-            uploadResults = await uploadGeminiAttachments(image, log,
-                localTest ? { timeoutMs: 60000, acceptDisclaimer: false } : {});
-            const failed = uploadResults.find(result => result.status !== 'confirmed');
-            if (failed) throw new Error(failed.error || `附件 ${failed.filename} 上传确认超时`);
-        }
-        // return {status: "success", message: "任务完成"};
-        // Step 5: 发送文字
-        console.log("2/5 正在发送...");
-        if(log) log.innerText = "2/5 正在发送...";
-
-        // 额外缓冲：Gemini 前端渲染缩略图需要时间
-        await new Promise(r => setTimeout(r, 5000));
-        const usesModernComposer = Boolean(document.querySelector('[data-chat-composer-dock] [data-test-id="prompt-input"]'));
-        const modernImageFlow = action === "generate_image" && usesModernComposer;
-        const previousVideoReplyKeys = action === "generate_video" && usesModernComposer
-            ? new Set(getModernReplyBlocks().map(getModernVideoReplyKey))
-            : undefined;
-        const waitForNewImage = localTest || modernImageFlow;
-        const previousReplies = waitForNewImage ? new Set(getImageReplyBlocks(modernImageFlow)) : undefined;
-        await sendPrompt(text);
-
-        // Step 6: 等待回答
-        console.log(`3/5 等待回答... [Action: ${action}]`);
-        if(log) log.innerText = "3/5 等待回答...";
-        
-        // 缓冲：让 Stop 按钮先出现
-        await new Promise(r => setTimeout(r, 3000));
-        
         let is_finnal = false;
         
         let return_data = null;
@@ -1589,7 +1641,9 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
 
         if (action === "generate_video") {
             // 视频需要使用超长、定制的监控逻辑 (15分钟)
-            const videoResult = await waitForVideoReady(900000, previousVideoReplyKeys);
+            const videoResult = await waitForVideoReady(resumeVideo?.remainingMs ?? 900000, previousVideoReplyKeys, {
+                turnId: resumeVideo?.turnId, checkBlankReply
+            });
             
             if (videoResult.status === 'error') {
                 throw new Error(videoResult.data || "生成视频失败"); // 直接抛出错误文字
@@ -1645,7 +1699,7 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             console.log("🎉 任务完成！...等待下载");
         }
 
-        if (localTest) return { images: return_data, uploadResults };
+        if (localTest) return { images: return_data, uploadResults, videoReplyKey };
 
         // ==========================================
         // 3. 发送成功消息给 Background
@@ -1714,6 +1768,8 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             url_id: urlId, // 携带提取到的 URL ID
             error: err.message
         });
+    } finally {
+        if (action === "generate_video") activeVideoReplyTasks.delete(task_id);
     }
 }
 
@@ -1746,6 +1802,36 @@ async function uploadGeminiAttachments(attachments, log, options = {}) {
     return results;
 }
 
+function showGeminiVideoTestResult(result) {
+    const log = document.getElementById('status-log');
+    const output = document.getElementById('gemini-test-output');
+    const downloadButton = findVideoDownloadButton(result.videoReplyKey);
+    const reply = downloadButton?.closest(GEMINI_MODERN_RESPONSE_SELECTOR) || downloadButton?.closest('message-content');
+    const video = reply?.querySelector('video');
+    const source = video?.currentSrc || video?.getAttribute('src') || video?.querySelector('source[src]')?.src;
+    if (!downloadButton) throw new Error('找不到本轮视频下载按钮');
+
+    output.replaceChildren();
+    if (source) {
+        const preview = document.createElement('video');
+        preview.src = source;
+        preview.controls = true;
+        preview.preload = 'metadata';
+        preview.style.cssText = 'display:block;max-width:100%;max-height:140px;margin-top:8px';
+        output.append(preview);
+    }
+    const download = document.createElement('button');
+    download.textContent = '下载测试视频';
+    download.onclick = () => {
+        const current = findVideoDownloadButton(result.videoReplyKey);
+        if (current) current.click();
+        else log.innerText = '找不到本轮视频下载按钮';
+    };
+    output.append(download);
+    log.innerText = result.uploadResults.length ? '✅ 测试图片已上传，已取得视频。' : '✅ 已从原对话取得视频。';
+    if (result.uploadResults.length) console.table(result.uploadResults);
+}
+
 async function typeAndSendTest(event) {
     const button = event.currentTarget;
     const log = document.getElementById('status-log');
@@ -1753,42 +1839,28 @@ async function typeAndSendTest(event) {
     button.disabled = true;
     try {
         output.replaceChildren();
-        log.innerText = '正在准备测试图片…';
+        log.innerText = '正在准备视频参考图…';
         const canvas = document.createElement('canvas');
-        canvas.width = canvas.height = 256;
+        canvas.width = 256;
+        canvas.height = 448;
         const context = canvas.getContext('2d');
         context.fillStyle = '#3565a9';
-        context.fillRect(0, 0, 256, 256);
+        context.fillRect(0, 0, canvas.width, canvas.height);
         context.fillStyle = '#f2c66d';
         context.beginPath();
-        context.arc(128, 128, 72, 0, Math.PI * 2);
+        context.arc(128, 224, 72, 0, Math.PI * 2);
         context.fill();
         const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
         if (!png) throw new Error('无法创建测试图片');
         const files = [new File([png], 'test-reference.png', { type: 'image/png' })];
         const result = await typeAndSend(
-            '参考上传的图片，保留蓝色背景，把金色圆形改成有纹理的金色月亮。请直接生成一张图片。',
-            0, files, false, 'generate_image', 'Neon', false, '9:16', { localTest: true }
+            '参考上传的图片，制作一段 9:16 的竖屏视频。保留蓝色背景，让金色圆形缓慢升起。请直接生成视频。',
+            0, files, false, 'generate_video', 'Neon', false, '9:16', { localTest: true }
         );
-        log.innerText = `✅ 已确认上传 ${result.uploadResults.length}/${files.length} 个附件，已取得 ${result.images.length} 张图片。`;
-        console.table(result.uploadResults);
-
-        result.images.forEach((image, index) => {
-            const preview = document.createElement('img');
-            preview.src = image;
-            preview.alt = `测试生成图片 ${index + 1}`;
-            preview.style.cssText = 'display:block;max-width:100%;max-height:140px;margin-top:8px';
-            const download = document.createElement('a');
-            download.href = image;
-            const { filename } = inferImageFileInfo(image, `gemini-test-${index + 1}`);
-            download.download = filename;
-            download.textContent = `下载图片 ${index + 1}`;
-            download.style.color = '#8ab4f8';
-            output.append(preview, download);
-        });
+        showGeminiVideoTestResult(result);
     } catch (error) {
-        log.innerText = `测试失败：${error.message}`;
-        console.error('图片全流程测试失败', error);
+        log.innerText = '测试失败：' + error.message;
+        console.error('视频全流程测试失败', error);
     } finally {
         button.disabled = false;
     }
@@ -1797,6 +1869,29 @@ async function typeAndSendTest(event) {
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === "health_check") {
         sendResponse({ success: true, page: "gemini" });
+        return false;
+    }
+
+    if (request.action === "resume_gemini_video_reply") {
+        const { task_id, path, turnId, remainingMs, localTest } = request;
+        if (window.location.pathname !== path || !turnId || !(remainingMs > 0)) {
+            sendResponse({ success: false });
+            return false;
+        }
+        if (!activeVideoReplyTasks.has(task_id)) {
+            if (localTest && !document.getElementById('btn-test')) createPanel();
+            const resumedTask = typeAndSend(undefined, task_id, undefined, false, "generate_video", undefined, false, undefined, {
+                localTest, resumeVideo: { turnId, remainingMs }
+            });
+            if (localTest) {
+                const button = document.getElementById('btn-test');
+                button.disabled = true;
+                void resumedTask.then(showGeminiVideoTestResult).catch(error => {
+                    document.getElementById('status-log').innerText = '测试失败：' + error.message;
+                }).finally(() => { button.disabled = false; });
+            }
+        }
+        sendResponse({ success: true });
         return false;
     }
 
@@ -1858,4 +1953,6 @@ function createPanel() {
 }
 
 // 启动面板
-setTimeout(createPanel, 2000);
+setTimeout(() => {
+    if (!document.getElementById('btn-test')) createPanel();
+}, 2000);
