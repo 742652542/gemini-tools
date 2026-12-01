@@ -113,8 +113,7 @@ function inspectVideoState(startTime) {
         return { status: 'pending' };
     }
 
-    const sendBtn = document.querySelector('button[aria-label="Send"]') ||
-                    document.querySelector('button[aria-label="发送"]') ||
+    const sendBtn = findGeminiSendButton() ||
                     document.querySelector('button[aria-label*="麦克风"]') ||
                     document.querySelector('button[aria-label*="microphone" i]') ||
                     document.querySelector('button[aria-label*="语音输入"]') ||
@@ -207,8 +206,7 @@ function waitForReplyComplete(timeoutMs = 240000) {
             if(!generateBtn && (Date.now() - startTime > 3000)){
                 let isComplete = false;
                 // 查找可以判断为完成的按钮
-                const sendBtn = document.querySelector('button[aria-label="Send"]') ||
-                                document.querySelector('button[aria-label="发送"]') ||
+                const sendBtn = findGeminiSendButton() ||
                                 document.querySelector('button[aria-label*="麦克风"]') ||
                                 document.querySelector('button[aria-label*="microphone" i]') ||
                                 document.querySelector('button[aria-label*="语音输入"]') ||
@@ -344,7 +342,7 @@ async function imageUrlToBase64(url) {
     const intervalMs = 2000;
 
     if (!url) return null;
-    if (url.startsWith("data:")) return url;
+    if (url.startsWith("data:")) return { status: "success", data: url };
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         const result = await new Promise(async (resolve) => {
@@ -585,7 +583,7 @@ function getReplyBlockText(block) {
     return (clone.textContent || '').replace(/\s+/g, ' ').trim();
 }
 
-async function findLatestUsableReplyBlock(timeoutMs = 60000) {
+async function findLatestUsableReplyBlock(timeoutMs = 60000, previousReplies) {
     const startTime = Date.now();
     let latestNonEmptyBlock = null;
 
@@ -593,6 +591,7 @@ async function findLatestUsableReplyBlock(timeoutMs = 60000) {
         const responseBlocks = Array.from(document.querySelectorAll('message-content')).reverse();
 
         for (const block of responseBlocks) {
+            if (previousReplies?.has(block)) continue;
             const images = getReplyBlockImages(block);
             const textContent = getReplyBlockText(block);
 
@@ -616,11 +615,11 @@ function findLatestImageReplyBlock() {
         .find(block => getReplyBlockImages(block).length > 0) || null;
 }
 
-async function getLatestReplyImages(task_id) {
+async function getLatestReplyImages(task_id, { timeoutMs, previousReplies } = {}) {
     await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
 
     const responseBlocks = document.querySelectorAll('message-content');
-    if (responseBlocks.length === 0){
+    if (!previousReplies && responseBlocks.length === 0){
         const container = document.querySelectorAll("response-container");
         if (container.length === 0) {
             console.log("对话窗口丢失了。");
@@ -630,7 +629,7 @@ async function getLatestReplyImages(task_id) {
         return { status: 'error', data: '未找到回答' };
     } 
 
-    const lastBlock = await findLatestUsableReplyBlock();
+    const lastBlock = await findLatestUsableReplyBlock(timeoutMs, previousReplies);
     if (!lastBlock) {
         console.log("未找到有效回答");
         return { status: 'error', data: '未找到有效回答' };
@@ -899,63 +898,87 @@ function inferImageFileInfo(base64Str, nameHint) {
     return { mimeType, filename };
 }
 
-async function pasteImage(base64Str, name = "image1.png", options = {}) {
-    console.log("📋 准备模拟粘贴图片...");
+function findGeminiPromptInput() {
+    return document.querySelector('[data-chat-composer-dock] [data-test-id="prompt-input"][contenteditable="true"]') ||
+        document.querySelector('div[contenteditable="true"]') ||
+        document.querySelector('rich-textarea div[role="textbox"]');
+}
 
-    // 尝试重新获取输入框，防止 DOM 刷新导致元素失效
-    const inputBox = document.querySelector('div[contenteditable="true"]') || 
-                     document.querySelector('rich-textarea div[role="textbox"]');
-
+async function uploadGeminiAttachment(file, options) {
+    const inputBox = findGeminiPromptInput();
     if (!inputBox) throw new Error("找不到输入框");
 
-    const { mimeType, filename } = inferImageFileInfo(base64Str, name);
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    if (!/^(image|video)\//.test(file.type)) {
+        const composer = inputBox.closest('[data-chat-composer-dock]') || document;
+        const fileInput = composer.querySelector('input[type="file"]:not([webkitdirectory])');
+        if (!fileInput) throw new Error("找不到文件上传控件");
 
-    console.log("🚀 图片信息:", mimeType, filename);
+        return waitForUploadSuccess(() => {
+            fileInput.files = transfer.files;
+            fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+        }, options);
+    }
 
-    // 转换文件
-    const file = base64ToFile(base64Str, filename, mimeType);
-    const dt = new DataTransfer();
-    dt.items.add(file);
-
-    // 强制聚焦流程
-    inputBox.blur(); // 先失焦
-    await new Promise(r => setTimeout(r, 100)); // 微小停顿
-    inputBox.focus(); // 再聚焦
-    await new Promise(r => setTimeout(r, 300)); // 等待聚焦动画完成
-
-    // 发送粘贴事件
+    inputBox.blur();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    inputBox.focus();
+    await new Promise(resolve => setTimeout(resolve, 300));
     const pasteEvent = new ClipboardEvent('paste', {
         bubbles: true,
         cancelable: true,
-        clipboardData: dt
+        clipboardData: transfer
     });
-    
     return waitForUploadSuccess(() => {
         inputBox.dispatchEvent(pasteEvent);
-        console.log("📋 粘贴事件已触发");
     }, options);
 }
 
+function findGeminiSendButton(root = document, canUse = () => true) {
+    const selectors = [
+        'button[data-test-id="send-button"]',
+        'button[type="submit"][aria-label="发送消息"]',
+        'button[type="submit"][aria-label="Send message" i]',
+        'button[aria-label="Send"]',
+        'button[aria-label="发送"]'
+    ];
+    return Array.from(root.querySelectorAll(selectors.join(', '))).find(canUse);
+}
 
 async function sendPrompt(text) {
     console.log("📝 输入文字并发送...");
-    const inputBox = document.querySelector('div[contenteditable="true"]') || 
-                     document.querySelector('rich-textarea div[role="textbox"]');
-    
-    inputBox.focus();
-    document.execCommand('insertText', false, text); 
-    
-    await new Promise(r => setTimeout(r, 500)); // UI 缓冲
+    const newInputSelector = '[data-chat-composer-dock] [data-test-id="prompt-input"][contenteditable="true"]';
+    const inputBox = findGeminiPromptInput();
+    if (!inputBox) throw new Error("找不到输入框");
 
-    const sendBtn = document.querySelector('button[aria-label="Send"]') || 
-                    document.querySelector('button[aria-label="发送"]');
-    
-    if (sendBtn) {
-        sendBtn.click();
-        console.log("🚀 发送按钮已点击");
-    } else {
-        throw new Error("找不到发送按钮");
+    inputBox.focus();
+    document.execCommand('insertText', false, text);
+
+    const isNewComposer = inputBox.matches(newInputSelector);
+    const canSend = button => isVisibleElement(button) &&
+        !button.matches(':disabled') && !button.closest('[hidden], [aria-hidden="true"], [aria-disabled="true"]');
+    await new Promise(resolve => setTimeout(resolve, 500));
+
+    const deadline = Date.now() + 5000;
+    let foundButton = false;
+    while (Date.now() < deadline) {
+        const scope = isNewComposer
+            ? document.querySelector(newInputSelector)?.closest('[data-chat-composer-dock]')
+            : document;
+        const sendBtn = scope && findGeminiSendButton(scope, button => {
+            foundButton = true;
+            return canSend(button);
+        });
+        if (sendBtn) {
+            sendBtn.click();
+            console.log("🚀 发送按钮已点击");
+            return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 200));
     }
+
+    throw new Error(foundButton ? "发送按钮尚不可用" : "找不到发送按钮");
 }
 
 async function selectGeminiGenerationTool(action, options = {}) {
@@ -1400,12 +1423,12 @@ async function createNewChat(action, modelName, targetRatio = "9:16") {
         console.log("🚀 开启新对话已点击");
 
         await new Promise(r => setTimeout(r, 1000));
-        await selectGeminiGenerationTool(action);
+        const toolSelected = await selectGeminiGenerationTool(action);
         await selectGeminiModel(action, modelName);
         if (action === "generate_video") {
             await selectGeminiVideoAspectRatio(targetRatio || "9:16");
         }
-        
+        return toolSelected;
     } else {
         throw new Error("找不到开启新对话");
     }
@@ -1432,11 +1455,12 @@ async function prepareGeminiImagePreload() {
 // 5. 流程编排 (测试入口)
 // ==========================================
 
-async function typeAndSend(text = "根据图片，生成一张有年代感的图片", task_id = 0, image=[], is_continue = false, action = "generate_image", model = "Pro", usePreloadedTab = false, targetRatio = "9:16") {
+async function typeAndSend(text = "根据图片，生成一张有年代感的图片", task_id = 0, image=[], is_continue = false, action = "generate_image", model = "Pro", usePreloadedTab = false, targetRatio = "9:16", { localTest = false } = {}) {
     const log = document.getElementById('status-log');
     if(log) log.innerText = `🚀 任务启动: ${task_id} (${action})`;
     let urlId = null;
     let taskCompletionSent = false;
+    let uploadResults = [];
     try {
         // ==========================================
         // 1. 完整流程 (解开注释)
@@ -1449,7 +1473,8 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
         } else {
             console.log(`1/5 创建新聊天窗口... [Action: ${action}, Model: ${model}]`);
             if(log) log.innerText = "1/5 创建新聊天窗口...";
-            await createNewChat(action, model, targetRatio);
+            const toolSelected = await createNewChat(action, model, targetRatio);
+            if (localTest && !toolSelected) throw new Error("未能选中生成图片工具");
             await new Promise(r => setTimeout(r, 2000));
         }
         
@@ -1464,7 +1489,8 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
 
        
         if (image) {
-            const uploadResults = await uploadGeminiAttachments(image, log);
+            uploadResults = await uploadGeminiAttachments(image, log,
+                localTest ? { timeoutMs: 60000, acceptDisclaimer: false } : {});
             const failed = uploadResults.find(result => result.status !== 'confirmed');
             if (failed) throw new Error(failed.error || `附件 ${failed.filename} 上传确认超时`);
         }
@@ -1475,6 +1501,7 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
 
         // 额外缓冲：Gemini 前端渲染缩略图需要时间
         await new Promise(r => setTimeout(r, 5000));
+        const previousReplies = localTest ? new Set(document.querySelectorAll('message-content')) : undefined;
         await sendPrompt(text);
 
         // Step 6: 等待回答
@@ -1501,9 +1528,9 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
                 is_finnal = true;
                 return_data = videoResult.data; // 保存 URL ID
             }
-        } else {
-            // 图片和文本使用常规监听 (2分钟)
-            is_finnal = await waitForReplyComplete(); 
+        } else if (!localTest) {
+            // 图片和文本使用常规监听
+            is_finnal = await waitForReplyComplete();
         }
 
         const currentUrl = window.location.href;
@@ -1512,17 +1539,17 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
            urlId = appMatch[1];
            console.log(`🔗 提取到对话 URL ID: ${urlId}`);
         }
-        if (!is_finnal) throw new Error("任务超时 (生成等待失败)");
+        if (!is_finnal && !localTest) throw new Error("任务超时 (生成等待失败)");
 
         // ==========================================
         // 2. 抓取结果
         // ==========================================
         console.log("4/5 处理结果...");
-        if(log) log.innerText = "4/5 处理结果...";
+        if (log) log.innerText = localTest ? "正在等待 Gemini 生成图片…" : "4/5 处理结果...";
         
         if (action === "generate_image") {
-            // 获取图片处理 (保持原有逻辑)
-            imageResult = await getLatestReplyImages(task_id);
+            const imageResult = await getLatestReplyImages(task_id,
+                localTest ? { timeoutMs: 240000, previousReplies } : undefined);
             if (imageResult.status === "error") {
                 throw new Error(imageResult.data || "show-生成图片失败,请重试。"); // 直接抛出错误文字
             } else if (imageResult.status === "success") {
@@ -1545,6 +1572,8 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             // 视频处理：获取最后一条消息的内容
             console.log("🎉 任务完成！...等待下载");
         }
+
+        if (localTest) return { images: return_data, uploadResults };
 
         // ==========================================
         // 3. 发送成功消息给 Background
@@ -1593,6 +1622,8 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
         console.error("❌ 任务失败:", err);
         if(log) log.innerText = "❌ 错误: " + err.message;
 
+        if (localTest) throw err;
+
         // task_completed above already carries the generated result. Do not
         // send a second, contradictory completion message if its download
         // action could not be armed; the background can recover or time out.
@@ -1617,15 +1648,21 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
 async function uploadGeminiAttachments(attachments, log, options = {}) {
     const results = [];
     for (const [index, attachment] of attachments.entries()) {
-        const mimeType = extractMimeFromBase64(attachment) || 'image/png';
-        const name = mimeType.startsWith('video/') ? `video ${index + 1}.mp4` : `image ${index + 1}.png`;
-        const { filename } = inferImageFileInfo(attachment, name);
+        let filename = attachment?.name || `附件 ${index + 1}`;
         if (log) log.innerText = `正在上传第 ${index + 1}/${attachments.length} 个附件…`;
 
         await new Promise(resolve => setTimeout(resolve, 1000));
         let result;
         try {
-            result = await pasteImage(attachment, filename, options);
+            let file = attachment;
+            if (typeof attachment === 'string') {
+                const mimeType = extractMimeFromBase64(attachment) || 'image/png';
+                const name = mimeType.startsWith('video/') ? `video ${index + 1}.mp4` : `image ${index + 1}.png`;
+                const info = inferImageFileInfo(attachment, name);
+                filename = info.filename;
+                file = base64ToFile(attachment, filename, info.mimeType);
+            }
+            result = await uploadGeminiAttachment(file, options);
         } catch (error) {
             result = { status: 'error', error: error.message };
         }
@@ -1640,33 +1677,49 @@ async function uploadGeminiAttachments(attachments, log, options = {}) {
 async function typeAndSendTest(event) {
     const button = event.currentTarget;
     const log = document.getElementById('status-log');
+    const output = document.getElementById('gemini-test-output');
     button.disabled = true;
     try {
-        if (log) log.innerText = '正在开启视频对话…';
-        await createNewChat('generate_video', 'Neon');
+        output.replaceChildren();
+        log.innerText = '正在准备图片和文本附件…';
         const canvas = document.createElement('canvas');
         canvas.width = canvas.height = 256;
         const context = canvas.getContext('2d');
-        const images = ['#3565a9', '#9e534c', '#367b62'].map(color => {
-            context.fillStyle = color;
-            context.fillRect(0, 0, canvas.width, canvas.height);
-            return canvas.toDataURL('image/png');
+        context.fillStyle = '#3565a9';
+        context.fillRect(0, 0, 256, 256);
+        context.fillStyle = '#f2c66d';
+        context.beginPath();
+        context.arc(128, 128, 72, 0, Math.PI * 2);
+        context.fill();
+        const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+        if (!png) throw new Error('无法创建测试图片');
+        const files = [
+            new File([png], 'test-reference.png', { type: 'image/png' }),
+            new File(['保留蓝色背景和金色圆形，把圆形改成一个有纹理的金色月亮。'], 'test-brief.txt', { type: 'text/plain' })
+        ];
+        const result = await typeAndSend(
+            '参考上传的图片，并按 test-brief.txt 的要求生成一张图片。请直接生成图片。',
+            0, files, false, 'generate_image', 'Neon', false, '9:16', { localTest: true }
+        );
+        log.innerText = `✅ 已确认上传 ${result.uploadResults.length}/${files.length} 个附件，已取得 ${result.images.length} 张图片。`;
+        console.table(result.uploadResults);
+
+        result.images.forEach((image, index) => {
+            const preview = document.createElement('img');
+            preview.src = image;
+            preview.alt = `测试生成图片 ${index + 1}`;
+            preview.style.cssText = 'display:block;max-width:100%;max-height:140px;margin-top:8px';
+            const download = document.createElement('a');
+            download.href = image;
+            const { filename } = inferImageFileInfo(image, `gemini-test-${index + 1}`);
+            download.download = filename;
+            download.textContent = `下载图片 ${index + 1}`;
+            download.style.color = '#8ab4f8';
+            output.append(preview, download);
         });
-        const results = await uploadGeminiAttachments(images, log, { timeoutMs: 60000, acceptDisclaimer: false });
-        const lines = images.map((_, index) => {
-            const result = results[index];
-            if (!result) return `图片 ${index + 1}：未开始`;
-            if (result.status === 'confirmed') {
-                const signal = result.httpStatus ? `${result.source} HTTP ${result.httpStatus}` : result.source;
-                return `${result.filename}：已确认（${signal}，${result.elapsedMs} ms）`;
-            }
-            return `${result.filename}：${result.error || '等待服务器确认超时'}`;
-        });
-        if (log) log.innerText = lines.join('\n');
-        console.table(results);
     } catch (error) {
-        if (log) log.innerText = `测试失败：${error.message}`;
-        console.error('上传测试失败', error);
+        log.innerText = `测试失败：${error.message}`;
+        console.error('图片全流程测试失败', error);
     } finally {
         button.disabled = false;
     }
@@ -1726,6 +1779,7 @@ function createPanel() {
         <div style="position:fixed; bottom:80px; right:20px; z-index:99999; background:#202124; padding:15px; border-radius:8px; border:1px solid #5f6368; color:white; font-family:sans-serif; width:220px; box-shadow:0 4px 12px rgba(0,0,0,0.5);">
             <h3 style="margin:0 0 10psx 0; font-size:14px; color:#e8eaed;">Gemini 全自动机器人</h3>
             <button id="btn-test" style="width:100%; padding:8px; background:#8ab4f8; border:none; border-radius:4px; cursor:pointer; color:#202124; font-weight:bold;">⚡ 运行全流程测试</button>
+            <div id="gemini-test-output" style="max-height:260px;overflow-y:auto"></div>
            
             <div id="status-log" style="margin-top:10px; font-size:12px; color:#9aa0a6;">就绪</div>
         </div>
