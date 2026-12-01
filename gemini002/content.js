@@ -962,6 +962,11 @@ async function selectGeminiGenerationTool(action, options = {}) {
     }
 
     if (!toolboxBtn) {
+        const inputMenuBtn = document.querySelector('button[aria-label="打开输入菜单，以选择工具和上传内容类型"]');
+        if (inputMenuBtn) {
+            return selectGeminiInputMenuTool(inputMenuBtn, action);
+        }
+
         console.warn("⚠️ 未找到工具箱按钮");
         if (strict) {
             return false;
@@ -1017,6 +1022,40 @@ async function selectGeminiGenerationTool(action, options = {}) {
 
     await new Promise(r => setTimeout(r, 1000));
     return foundTargetBtn;
+}
+
+async function selectGeminiInputMenuTool(inputMenuBtn, action) {
+    if (inputMenuBtn.getAttribute('aria-expanded') !== 'true') {
+        inputMenuBtn.click();
+        console.log("🚀 工具箱按钮已点击");
+    }
+
+    const targetBtnText = action === "generate_video" ? "视频" : "图片";
+    const toolLabel = action === "generate_video"
+        ? /^(?:(?:制作|生成|创建)视频|视频|(?:create|generate) (?:a )?video|video)(?:\s|$)/i
+        : /^(?:(?:制作|生成|创建)图片|图片|(?:create|generate) (?:an? )?images?|images?)(?:\s|$)/i;
+    const menuItemSelector = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], button';
+    const deadline = Date.now() + 6000;
+
+    while (Date.now() < deadline) {
+        // 新版菜单打开后才设置 aria-controls，菜单可挂载到聊天区域外。
+        const menuId = inputMenuBtn.getAttribute('aria-controls');
+        const menu = menuId && document.getElementById(menuId);
+        const item = menu && Array.from(menu.querySelectorAll(menuItemSelector)).find(item =>
+            isVisibleElement(item) && !item.disabled && item.getAttribute('aria-disabled') !== 'true' &&
+            (toolLabel.test(item.getAttribute('aria-label') || '') || toolLabel.test(getMenuItemText(item)))
+        );
+
+        if (clickMenuItem(item)) {
+            console.log(`🚀 '${targetBtnText}'菜单项已点击`);
+            await new Promise(r => setTimeout(r, 1000));
+            return true;
+        }
+        await new Promise(r => setTimeout(r, 200));
+    }
+
+    console.warn(`⚠️ 未找到'${targetBtnText}'按钮`);
+    return false;
 }
 
 function isVisibleElement(element) {
