@@ -16,27 +16,52 @@ s.onload = function() { this.remove(); };
 // ==========================================
 
 /**
- * 等待附件上传完成信号 (来自 injected.js)
+ * 在派发粘贴事件前开始计时，等待当前附件的上传确认。
  */
-function waitForUploadSuccess(timeoutMs = 600000) {
-    return new Promise((resolve) => {
-        console.log("⏳ [2/5] 开始监听上传信号...");
-        const handler = () => {
-            console.log("✅ 收到上传成功信号");
+function waitForUploadSuccess(dispatchPaste, { timeoutMs = 600000, acceptDisclaimer = true } = {}) {
+    const usesNewComposer = Boolean(document.querySelector('[data-chat-composer-dock] [data-test-id="prompt-input"]'));
+
+    return new Promise((resolve, reject) => {
+        const startedAt = performance.now();
+        const cleanup = () => {
             clearTimeout(timer);
-            window.removeEventListener('GEMINI_UPLOAD_COMPLETE', handler);
-            resolve(true);
+            clearInterval(agreeTimer);
+            window.removeEventListener('GEMINI_UPLOAD_FINALIZED', onFinalized);
+            window.removeEventListener('GEMINI_UPLOAD_COMPLETE', onLegacyComplete);
         };
-        window.addEventListener('GEMINI_UPLOAD_COMPLETE', handler);
-        const timer = setTimeout(() => {
-            window.removeEventListener('GEMINI_UPLOAD_COMPLETE', handler);
-            console.warn("⚠️ 等待上传超时 (附件可能未被支持，或网络太慢)");
-            resolve(false); 
-        }, timeoutMs);
+        const finish = result => {
+            cleanup();
+            resolve({ ...result, elapsedMs: Math.round(performance.now() - startedAt) });
+        };
+        const onFinalized = event => finish({
+            status: 'confirmed',
+            httpStatus: event.detail.status,
+            source: event.detail.transport
+        });
+        const onLegacyComplete = () => finish({ status: 'confirmed', source: '旧版上传事件' });
+
+        window.addEventListener('GEMINI_UPLOAD_FINALIZED', onFinalized);
+        if (!usesNewComposer) window.addEventListener('GEMINI_UPLOAD_COMPLETE', onLegacyComplete);
+        const timer = setTimeout(() => finish({ status: 'timeout' }), timeoutMs);
+        let clickedAgreement;
+        const agreeTimer = acceptDisclaimer ? setInterval(() => {
+            const button = document.querySelector('button[aria-label="同意（关闭对话框并同意免责声明）"]');
+            if (button && button !== clickedAgreement) {
+                clickedAgreement = button;
+                button.click();
+                console.log("点击了同意按钮");
+            }
+        }, 1000) : undefined;
+
+        try {
+            console.log("⏳ [2/5] 开始监听当前附件的上传响应...");
+            dispatchPaste();
+        } catch (error) {
+            cleanup();
+            reject(error);
+        }
     });
 }
-
-
 
 
 /**
@@ -874,7 +899,7 @@ function inferImageFileInfo(base64Str, nameHint) {
     return { mimeType, filename };
 }
 
-async function pasteImage(base64Str,name="image1.png") {
+async function pasteImage(base64Str, name = "image1.png", options = {}) {
     console.log("📋 准备模拟粘贴图片...");
 
     // 尝试重新获取输入框，防止 DOM 刷新导致元素失效
@@ -905,8 +930,10 @@ async function pasteImage(base64Str,name="image1.png") {
         clipboardData: dt
     });
     
-    inputBox.dispatchEvent(pasteEvent);
-    console.log("📋 粘贴事件已触发");
+    return waitForUploadSuccess(() => {
+        inputBox.dispatchEvent(pasteEvent);
+        console.log("📋 粘贴事件已触发");
+    }, options);
 }
 
 
@@ -1437,51 +1464,9 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
 
        
         if (image) {
-            console.log("一共上传的附件数量: " + image.length + "个");
-            for (let i = 0; i < image.length; i++) {
-                const attachmentMime = extractMimeFromBase64(image[i]) || "image/png";
-                const attachmentType = attachmentMime.startsWith("video/") ? "视频" : "图片";
-                const attachmentName = attachmentType === "视频" ? `video ${i + 1}.mp4` : `image ${i + 1}.png`;
-                console.log("⏳ [2/5] 正在处理第 " + (i + 1) + " 个附件 (" + attachmentType + ")...");
-                if (log) log.innerText = "正在上传第 " + (i + 1) + "/" + image.length + " 张...";
-        
-                // 1. 先创建监听 Promise (这步顺序是对的，要在动作发生前监听)
-                const uploadPromise = waitForUploadSuccess(); 
-        
-                // 2. 执行粘贴
-                // 【建议】粘贴前也加一个小缓冲，确保输入框是聚焦的
-                await new Promise(r => setTimeout(r, 1000)); 
-                console.log(attachmentName + " 粘贴" + attachmentType + "...");
-                await pasteImage(image[i], attachmentName);
-                //间隔1秒 执行
-                const uploadTimer = setInterval(function(){
-                    const agreeButton = document.querySelector('button[aria-label="同意（关闭对话框并同意免责声明）"]');
-                    if (agreeButton) {
-                        agreeButton.click();
-                        console.log("点击了同意按钮");
-                    } else {
-                        console.log("未找到同意按钮");
-                    }
-                },1000)
-                
-
-                // 3. 等待上传信号
-                const isUploaded = await uploadPromise;
-                if (!isUploaded) throw new Error("第 " + (i+1) + " 个附件上传超时");
-                clearInterval(uploadTimer);
-
-
-                console.log("✅ 第 " + (i + 1) + " 个附件上传完毕");
-        
-                // ============================================================
-                // 核心修复：这里必须加延迟！
-                // 给 Gemini UI 一点时间来渲染缩略图并重置输入框状态
-                // ============================================================
-                if (i < image.length - 1) { // 如果不是最后一张，就需要等待
-                    console.log("💤 冷却 1 秒，等待 UI 恢复...");
-                    await new Promise(r => setTimeout(r, 1000)); 
-                }
-            }
+            const uploadResults = await uploadGeminiAttachments(image, log);
+            const failed = uploadResults.find(result => result.status !== 'confirmed');
+            if (failed) throw new Error(failed.error || `附件 ${failed.filename} 上传确认超时`);
         }
         // return {status: "success", message: "任务完成"};
         // Step 5: 发送文字
@@ -1629,12 +1614,62 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
     }
 }
 
-async function typeAndSendTest() {
-    const theAction = "generate_video"; // 或者修改为您想要的默认测试动作
-    const theModel = "Pro";
-    await createNewChat(theAction, theModel);
+async function uploadGeminiAttachments(attachments, log, options = {}) {
+    const results = [];
+    for (const [index, attachment] of attachments.entries()) {
+        const mimeType = extractMimeFromBase64(attachment) || 'image/png';
+        const name = mimeType.startsWith('video/') ? `video ${index + 1}.mp4` : `image ${index + 1}.png`;
+        const { filename } = inferImageFileInfo(attachment, name);
+        if (log) log.innerText = `正在上传第 ${index + 1}/${attachments.length} 个附件…`;
 
-    console.log("📝 开启新对话");
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        let result;
+        try {
+            result = await pasteImage(attachment, filename, options);
+        } catch (error) {
+            result = { status: 'error', error: error.message };
+        }
+        results.push({ filename, ...result });
+        console.log('📎 附件上传结果', results[results.length - 1]);
+        if (result.status !== 'confirmed') break;
+        if (index < attachments.length - 1) await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    return results;
+}
+
+async function typeAndSendTest(event) {
+    const button = event.currentTarget;
+    const log = document.getElementById('status-log');
+    button.disabled = true;
+    try {
+        if (log) log.innerText = '正在开启视频对话…';
+        await createNewChat('generate_video', 'Neon');
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 256;
+        const context = canvas.getContext('2d');
+        const images = ['#3565a9', '#9e534c', '#367b62'].map(color => {
+            context.fillStyle = color;
+            context.fillRect(0, 0, canvas.width, canvas.height);
+            return canvas.toDataURL('image/png');
+        });
+        const results = await uploadGeminiAttachments(images, log, { timeoutMs: 60000, acceptDisclaimer: false });
+        const lines = images.map((_, index) => {
+            const result = results[index];
+            if (!result) return `图片 ${index + 1}：未开始`;
+            if (result.status === 'confirmed') {
+                const signal = result.httpStatus ? `${result.source} HTTP ${result.httpStatus}` : result.source;
+                return `${result.filename}：已确认（${signal}，${result.elapsedMs} ms）`;
+            }
+            return `${result.filename}：${result.error || '等待服务器确认超时'}`;
+        });
+        if (log) log.innerText = lines.join('\n');
+        console.table(results);
+    } catch (error) {
+        if (log) log.innerText = `测试失败：${error.message}`;
+        console.error('上传测试失败', error);
+    } finally {
+        button.disabled = false;
+    }
 }
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {

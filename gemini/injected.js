@@ -1,8 +1,56 @@
 (function() {
-    console.log("🚀 [Injected] 网络监听器已启动 (XHR Only)");
+    console.log("🚀 [Injected] 网络监听器已启动 (XHR / Fetch)");
 
     const originalXHROpen = XMLHttpRequest.prototype.open;
     const originalXHRSend = XMLHttpRequest.prototype.send;
+    const originalSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
+    const originalFetch = window.fetch;
+    const uploadRequests = new WeakMap();
+
+    function isGeminiUploadPost(method, url) {
+        if (String(method).toUpperCase() !== 'POST') return false;
+        try {
+            const requestUrl = new URL(url, window.location.href);
+            return requestUrl.origin === 'https://push.clients6.google.com' &&
+                requestUrl.pathname === '/upload/';
+        } catch {
+            return false;
+        }
+    }
+
+    function reportFinalUpload(status, uploadStatus, command, transport) {
+        if (status < 200 || status >= 300) return;
+        const final = uploadStatus
+            ? uploadStatus.trim().toLowerCase() === 'final'
+            : /(?:^|,)\s*finalize\s*(?:,|$)/i.test(command || '');
+        if (!final) return;
+
+        window.dispatchEvent(new CustomEvent('GEMINI_UPLOAD_FINALIZED', {
+            detail: { status, transport }
+        }));
+    }
+
+    XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+        const result = originalSetRequestHeader.apply(this, arguments);
+        const request = uploadRequests.get(this);
+        if (request && String(name).toLowerCase() === 'x-goog-upload-command') {
+            request.command = [request.command, value].filter(Boolean).join(',');
+        }
+        return result;
+    };
+
+    window.fetch = function(input, init) {
+        const result = originalFetch.apply(this, arguments);
+        const method = init?.method ?? input?.method ?? 'GET';
+        if (!isGeminiUploadPost(method, input?.url ?? input)) return result;
+
+        const command = new Headers(init?.headers ?? input?.headers).get('x-goog-upload-command');
+        return result.then(response => {
+            reportFinalUpload(response.status, response.headers.get('x-goog-upload-status'), command, 'Fetch');
+            return response;
+        });
+    };
+
     const originalCreateObjectURL = URL.createObjectURL;
     //     // 1. 标记目标请求
     // XMLHttpRequest.prototype.open = function(method, url) {
@@ -24,12 +72,22 @@
             this._isGeminiUpload = true;
             // console.log("📷 [Injected] 捕获到上传请求初始化...");
         }
-        return originalXHROpen.apply(this, arguments);
+        const result = originalXHROpen.apply(this, arguments);
+        uploadRequests.delete(this);
+        if (isGeminiUploadPost(method, url)) uploadRequests.set(this, { command: '' });
+        return result;
     };
 
     // 2. 监听请求完成
     XMLHttpRequest.prototype.send = function(body) {
-        if (this._isGeminiUpload) {
+        const request = uploadRequests.get(this);
+        if (request) {
+            this.addEventListener('loadend', () => {
+                if (uploadRequests.get(this) !== request) return;
+                reportFinalUpload(this.status, this.getResponseHeader('x-goog-upload-status'), request.command, 'XHR');
+            }, { once: true });
+        }
+        if (this._isGeminiUpload && !document.querySelector('[data-chat-composer-dock] [data-test-id="prompt-input"]')) {
             this.addEventListener('load', function() {
                 this._isGeminiUpload = false;
                 if (this.status === 200) {
