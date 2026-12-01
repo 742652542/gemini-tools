@@ -130,11 +130,42 @@ function inspectVideoState(startTime) {
     return { status: 'pending' };
 }
 
+function getModernVideoReplyKey(block) {
+    return block.querySelector('[data-model-response-turn-id]')?.getAttribute('data-model-response-turn-id') || block;
+}
+
+function findModernVideoDownloadButton(block) {
+    if (block?.getAttribute('data-turn-status') !== 'settled') return null;
+    const video = block.querySelector('video');
+    if (!video || !(video.currentSrc || video.getAttribute('src') || video.querySelector('source[src]'))) return null;
+
+    const button = block.querySelector('button[data-test-id="download-button"][aria-label="下载视频"], ' +
+        'button[data-test-id="download-button"][aria-label="Download video" i]') ||
+        block.querySelector('button[aria-label="下载视频"], button[aria-label="Download video" i]');
+    return button && !button.matches(':disabled') &&
+        !button.closest('[aria-disabled="true"], [hidden], [inert]') ? button : null;
+}
+
+function inspectModernVideoState(startTime, previousReplyKeys) {
+    const block = getModernReplyBlocks().reverse()
+        .find(reply => !previousReplyKeys.has(getModernVideoReplyKey(reply)));
+    if (block?.getAttribute('data-turn-status') !== 'settled') return { status: 'pending' };
+
+    const text = getReplyBlockText(block);
+    if (findModernVideoDownloadButton(block)) {
+        return { status: 'success', data: text, replyKey: getModernVideoReplyKey(block) };
+    }
+    if (block.querySelector('video') || Date.now() - startTime <= 3000) return { status: 'pending' };
+
+    const stillPreparing = /正在生成视频|视频已准备|稍后回来查看|generating your video|your video is ready|check back later|video_placeholder/i;
+    return text && !stillPreparing.test(text) ? { status: 'error', data: text } : { status: 'pending' };
+}
+
 /**
  * 专门用于等待视频生成完成的函数
  * 因为视频生成需要 5-10 分钟，不能用简单的"停止生成"按钮判定
  */
-function waitForVideoReady(timeoutMs = 900000) { // 默认 15 分钟
+function waitForVideoReady(timeoutMs = 900000, previousReplyKeys) { // 默认 15 分钟
     return new Promise((resolve) => {
         console.log(`⏳ [3/5] 开始持续监控视频生成状态 (最长等待 ${timeoutMs/60000} 分钟)...`);
 
@@ -152,7 +183,9 @@ function waitForVideoReady(timeoutMs = 900000) { // 默认 15 分钟
         };
 
         const check = () => {
-            const result = inspectVideoState(startTime);
+            const result = previousReplyKeys
+                ? inspectModernVideoState(startTime, previousReplyKeys)
+                : inspectVideoState(startTime);
 
             if (result.status === 'success') {
                 console.log("✅ 视频生成完毕！");
@@ -444,6 +477,9 @@ function ensureImageLoaded(img, timeoutMs = 30000) {
     });
 }
 
+const GEMINI_MODERN_RESPONSE_SELECTOR = '[data-test-id="model-response"][data-turn-status]';
+const GEMINI_MODERN_IMAGE_OUTPUT_SELECTOR = '[data-stream-block="assistant_boq_bard_application_ast_ImageGenerationOutput"]';
+
 const IMAGE_DOWNLOAD_BUTTON_SELECTORS = [
     'download-generated-image-button',
     'gem-icon-button[data-test-id="download-generated-image-button"]',
@@ -466,6 +502,8 @@ function getImageDownloadButtonElement(candidate) {
 
 function getReplyResponseScopes(block) {
     if (!block) return [];
+    const modernResponse = block.closest(GEMINI_MODERN_RESPONSE_SELECTOR);
+    if (modernResponse) return [modernResponse];
     return [
         block.closest('model-response'),
         block.closest('response-container'),
@@ -529,6 +567,13 @@ function findImageDownloadButton(block) {
 
 function getReplyBlockImages(block) {
     if (!block) return [];
+    if (block.matches(GEMINI_MODERN_RESPONSE_SELECTOR)) {
+        if (block.getAttribute('data-turn-status') !== 'settled') return [];
+        return Array.from(block.querySelectorAll(GEMINI_MODERN_IMAGE_OUTPUT_SELECTOR + ' img')).filter(img => {
+            const src = img.src || img.getAttribute('data-src') || '';
+            return src && !src.startsWith('data:image/gif;base64') && !src.includes('placeholder');
+        });
+    }
 
     const images = Array.from(block.querySelectorAll([
         'generated-image img',
@@ -569,6 +614,10 @@ function getReplyBlockText(block) {
     // textContent 会把“修改”等图片操作按钮文字也算作模型回复。
     // 在副本中移除生成图片和交互控件，只保留真正的回复正文。
     const clone = block.cloneNode(true);
+    if (block.matches(GEMINI_MODERN_RESPONSE_SELECTOR)) {
+        clone.querySelectorAll(GEMINI_MODERN_IMAGE_OUTPUT_SELECTOR + ', [data-testid="chat-response-action-bar"]')
+            .forEach(element => element.remove());
+    }
     clone.querySelectorAll([
         'generated-image',
         'message-actions',
@@ -583,15 +632,28 @@ function getReplyBlockText(block) {
     return (clone.textContent || '').replace(/\s+/g, ' ').trim();
 }
 
-async function findLatestUsableReplyBlock(timeoutMs = 60000, previousReplies) {
+function getModernReplyBlocks() {
+    return Array.from(document.querySelectorAll(GEMINI_MODERN_RESPONSE_SELECTOR));
+}
+
+function getImageReplyBlocks(modernOnly = false) {
+    if (!modernOnly) {
+        const legacyReplies = document.querySelectorAll('message-content');
+        if (legacyReplies.length) return Array.from(legacyReplies);
+    }
+    return getModernReplyBlocks();
+}
+
+async function findLatestUsableReplyBlock(timeoutMs = 60000, previousReplies, modernOnly = false) {
     const startTime = Date.now();
     let latestNonEmptyBlock = null;
 
     while (Date.now() - startTime < timeoutMs) {
-        const responseBlocks = Array.from(document.querySelectorAll('message-content')).reverse();
+        const responseBlocks = getImageReplyBlocks(modernOnly).reverse();
 
         for (const block of responseBlocks) {
             if (previousReplies?.has(block)) continue;
+            if (block.matches(GEMINI_MODERN_RESPONSE_SELECTOR) && block.getAttribute('data-turn-status') !== 'settled') continue;
             const images = getReplyBlockImages(block);
             const textContent = getReplyBlockText(block);
 
@@ -610,15 +672,15 @@ async function findLatestUsableReplyBlock(timeoutMs = 60000, previousReplies) {
     return latestNonEmptyBlock;
 }
 
-function findLatestImageReplyBlock() {
-    return Array.from(document.querySelectorAll('message-content')).reverse()
-        .find(block => getReplyBlockImages(block).length > 0) || null;
+function findLatestImageReplyBlock(modernOnly = false, previousReplies) {
+    return getImageReplyBlocks(modernOnly).reverse()
+        .find(block => !previousReplies?.has(block) && getReplyBlockImages(block).length > 0) || null;
 }
 
-async function getLatestReplyImages(task_id, { timeoutMs, previousReplies } = {}) {
+async function getLatestReplyImages(task_id, { timeoutMs, previousReplies, modernOnly = false } = {}) {
     await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
 
-    const responseBlocks = document.querySelectorAll('message-content');
+    const responseBlocks = getImageReplyBlocks(modernOnly);
     if (!previousReplies && responseBlocks.length === 0){
         const container = document.querySelectorAll("response-container");
         if (container.length === 0) {
@@ -629,7 +691,7 @@ async function getLatestReplyImages(task_id, { timeoutMs, previousReplies } = {}
         return { status: 'error', data: '未找到回答' };
     } 
 
-    const lastBlock = await findLatestUsableReplyBlock(timeoutMs, previousReplies);
+    const lastBlock = await findLatestUsableReplyBlock(timeoutMs, previousReplies, modernOnly);
     if (!lastBlock) {
         console.log("未找到有效回答");
         return { status: 'error', data: '未找到有效回答' };
@@ -700,11 +762,12 @@ async function getLatestReplyImages(task_id, { timeoutMs, previousReplies } = {}
     }
 }
 
-async function downloadImage(task_id) {
+async function downloadImage(task_id, modernOnly = false, previousReplies) {
     console.log("开始下载图片...");
     await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
 
-    const lastBlock = findLatestImageReplyBlock() || await findLatestUsableReplyBlock();
+    const lastBlock = findLatestImageReplyBlock(modernOnly, previousReplies) ||
+        await findLatestUsableReplyBlock(undefined, previousReplies, modernOnly);
     if (!lastBlock || getReplyBlockImages(lastBlock).length === 0) {
         console.warn("⚠️ 未找到包含生成图片的回答");
         return false;
@@ -725,7 +788,7 @@ async function downloadImage(task_id) {
         await new Promise(r => setTimeout(r, 1000));
 
         const clickDownloadButton = () => {
-            const currentReplyBlock = findLatestImageReplyBlock() || lastBlock;
+            const currentReplyBlock = findLatestImageReplyBlock(modernOnly, previousReplies) || lastBlock;
             const currentButton = findImageDownloadButton(currentReplyBlock);
             if (!currentButton) return false;
             currentButton.click();
@@ -759,21 +822,28 @@ async function downloadImage(task_id) {
 /**
  * 视频专用下载逻辑
  */
-async function downloadVideo(task_id) {
+function findVideoDownloadButton(replyKey) {
+    if (replyKey) {
+        const block = getModernReplyBlocks().find(reply => getModernVideoReplyKey(reply) === replyKey);
+        return findModernVideoDownloadButton(block);
+    }
+
+    // 旧版可能在视频后追加纯文本回复，倒序查找下载按钮。
+    const responseBlocks = document.querySelectorAll('message-content');
+    for (let i = responseBlocks.length - 1; i >= 0; i--) {
+        const button = responseBlocks[i].querySelector('button[aria-label="下载视频"]') ||
+                       responseBlocks[i].querySelector('button[aria-label="Download video"]');
+        if (button) return button;
+    }
+    return null;
+}
+
+async function downloadVideo(task_id, replyKey) {
     console.log("开始触发视频下载...");
     await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
 
-    const responseBlocks = document.querySelectorAll('message-content');
-    if (responseBlocks.length === 0) return false;
+    const downloadBtn = findVideoDownloadButton(replyKey);
 
-    // 查找包含“下载视频”属性的按钮；Gemini 可能在视频块后追加纯文本回复，所以倒序查找。
-    let downloadBtn = null;
-    for (let i = responseBlocks.length - 1; i >= 0; i--) {
-        downloadBtn = responseBlocks[i].querySelector('button[aria-label="下载视频"]') ||
-                      responseBlocks[i].querySelector('button[aria-label="Download video"]');
-        if (downloadBtn) break;
-    }
-                        
     if (downloadBtn) {
         console.log("🖱️ 找到'下载视频'按钮，准备触发拦截...");
 
@@ -796,13 +866,7 @@ async function downloadVideo(task_id) {
             await new Promise(r => setTimeout(r, 1000)); 
 
             const clickDownloadButton = () => {
-                const currentBlocks = document.querySelectorAll('message-content');
-                let currentDownloadBtn = null;
-                for (let i = currentBlocks.length - 1; i >= 0; i--) {
-                    currentDownloadBtn = currentBlocks[i].querySelector('button[aria-label="下载视频"]') ||
-                                         currentBlocks[i].querySelector('button[aria-label="Download video"]');
-                    if (currentDownloadBtn) break;
-                }
+                const currentDownloadBtn = findVideoDownloadButton(replyKey);
 
                 if (currentDownloadBtn) {
                     currentDownloadBtn.click();
@@ -1501,7 +1565,13 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
 
         // 额外缓冲：Gemini 前端渲染缩略图需要时间
         await new Promise(r => setTimeout(r, 5000));
-        const previousReplies = localTest ? new Set(document.querySelectorAll('message-content')) : undefined;
+        const usesModernComposer = Boolean(document.querySelector('[data-chat-composer-dock] [data-test-id="prompt-input"]'));
+        const modernImageFlow = action === "generate_image" && usesModernComposer;
+        const previousVideoReplyKeys = action === "generate_video" && usesModernComposer
+            ? new Set(getModernReplyBlocks().map(getModernVideoReplyKey))
+            : undefined;
+        const waitForNewImage = localTest || modernImageFlow;
+        const previousReplies = waitForNewImage ? new Set(getImageReplyBlocks(modernImageFlow)) : undefined;
         await sendPrompt(text);
 
         // Step 6: 等待回答
@@ -1515,10 +1585,11 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
         
         let return_data = null;
         let return_message = null;
+        let videoReplyKey;
 
         if (action === "generate_video") {
             // 视频需要使用超长、定制的监控逻辑 (15分钟)
-            const videoResult = await waitForVideoReady(900000); 
+            const videoResult = await waitForVideoReady(900000, previousVideoReplyKeys);
             
             if (videoResult.status === 'error') {
                 throw new Error(videoResult.data || "生成视频失败"); // 直接抛出错误文字
@@ -1526,10 +1597,11 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
                 throw new Error("任务超时 (视频生成等待超过 15 分钟)");
             } else if (videoResult.status === 'success') {
                 is_finnal = true;
-                return_data = videoResult.data; // 保存 URL ID
+                return_data = videoResult.data;
+                videoReplyKey = videoResult.replyKey;
             }
-        } else if (!localTest) {
-            // 图片和文本使用常规监听
+        } else if (!waitForNewImage) {
+            // 旧版图片和文本使用常规监听
             is_finnal = await waitForReplyComplete();
         }
 
@@ -1539,17 +1611,17 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
            urlId = appMatch[1];
            console.log(`🔗 提取到对话 URL ID: ${urlId}`);
         }
-        if (!is_finnal && !localTest) throw new Error("任务超时 (生成等待失败)");
+        if (!is_finnal && !waitForNewImage) throw new Error("任务超时 (生成等待失败)");
 
         // ==========================================
         // 2. 抓取结果
         // ==========================================
         console.log("4/5 处理结果...");
-        if (log) log.innerText = localTest ? "正在等待 Gemini 生成图片…" : "4/5 处理结果...";
+        if (log) log.innerText = waitForNewImage ? "正在等待 Gemini 生成图片…" : "4/5 处理结果...";
         
         if (action === "generate_image") {
             const imageResult = await getLatestReplyImages(task_id,
-                localTest ? { timeoutMs: 240000, previousReplies } : undefined);
+                waitForNewImage ? { timeoutMs: 240000, previousReplies, modernOnly: modernImageFlow } : undefined);
             if (imageResult.status === "error") {
                 throw new Error(imageResult.data || "show-生成图片失败,请重试。"); // 直接抛出错误文字
             } else if (imageResult.status === "success") {
@@ -1607,12 +1679,12 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
         // interceptor has been armed and Gemini's action has been clicked.
         if (action === "generate_image") {
             if (log) log.innerText = "📥 正在触发图片下载...";
-            if (!await downloadImage(task_id)) {
+            if (!await downloadImage(task_id, modernImageFlow, previousReplies)) {
                 throw new Error("未能触发图片下载按钮");
             }
         } else if (action === "generate_video") {
             if (log) log.innerText = "📥 正在触发视频下载...";
-            if (!await downloadVideo(task_id)) {
+            if (!await downloadVideo(task_id, videoReplyKey)) {
                 throw new Error("未能触发视频下载按钮");
             }
         }
@@ -1681,7 +1753,7 @@ async function typeAndSendTest(event) {
     button.disabled = true;
     try {
         output.replaceChildren();
-        log.innerText = '正在准备图片和文本附件…';
+        log.innerText = '正在准备测试图片…';
         const canvas = document.createElement('canvas');
         canvas.width = canvas.height = 256;
         const context = canvas.getContext('2d');
@@ -1693,12 +1765,9 @@ async function typeAndSendTest(event) {
         context.fill();
         const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
         if (!png) throw new Error('无法创建测试图片');
-        const files = [
-            new File([png], 'test-reference.png', { type: 'image/png' }),
-            new File(['保留蓝色背景和金色圆形，把圆形改成一个有纹理的金色月亮。'], 'test-brief.txt', { type: 'text/plain' })
-        ];
+        const files = [new File([png], 'test-reference.png', { type: 'image/png' })];
         const result = await typeAndSend(
-            '参考上传的图片，并按 test-brief.txt 的要求生成一张图片。请直接生成图片。',
+            '参考上传的图片，保留蓝色背景，把金色圆形改成有纹理的金色月亮。请直接生成一张图片。',
             0, files, false, 'generate_image', 'Neon', false, '9:16', { localTest: true }
         );
         log.innerText = `✅ 已确认上传 ${result.uploadResults.length}/${files.length} 个附件，已取得 ${result.images.length} 张图片。`;
