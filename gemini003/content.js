@@ -1032,7 +1032,7 @@ async function selectGeminiInputMenuTool(inputMenuBtn, action) {
 
     const targetBtnText = action === "generate_video" ? "视频" : "图片";
     const toolLabel = action === "generate_video"
-        ? /^(?:(?:制作|生成|创建)视频|视频|(?:create|generate) (?:a )?video|video)(?:\s|$)/i
+        ? /^(?:(?:制作|生成|创建|创作)视频|视频|(?:create|generate) (?:a )?video|video)(?:\s|$)/i
         : /^(?:(?:制作|生成|创建)图片|图片|(?:create|generate) (?:an? )?images?|images?)(?:\s|$)/i;
     const menuItemSelector = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], button';
     const deadline = Date.now() + 6000;
@@ -1041,10 +1041,15 @@ async function selectGeminiInputMenuTool(inputMenuBtn, action) {
         // 新版菜单打开后才设置 aria-controls，菜单可挂载到聊天区域外。
         const menuId = inputMenuBtn.getAttribute('aria-controls');
         const menu = menuId && document.getElementById(menuId);
-        const item = menu && Array.from(menu.querySelectorAll(menuItemSelector)).find(item =>
-            isVisibleElement(item) && !item.disabled && item.getAttribute('aria-disabled') !== 'true' &&
-            (toolLabel.test(item.getAttribute('aria-label') || '') || toolLabel.test(getMenuItemText(item)))
-        );
+        const item = menu && Array.from(menu.querySelectorAll(menuItemSelector)).find(item => {
+            if (!isVisibleElement(item) || item.disabled || item.getAttribute('aria-disabled') === 'true') return false;
+            if (toolLabel.test(item.getAttribute('aria-label') || '')) return true;
+
+            // 图标的文本也会进入 textContent，例如 image_create生成图片。
+            const label = item.cloneNode(true);
+            label.querySelectorAll('[aria-hidden="true"]').forEach(icon => icon.remove());
+            return toolLabel.test(getMenuItemText(label));
+        });
 
         if (clickMenuItem(item)) {
             console.log(`🚀 '${targetBtnText}'菜单项已点击`);
