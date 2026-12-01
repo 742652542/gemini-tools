@@ -915,6 +915,16 @@ function recoverTaskAfterTabCrash(taskId, reason = "任务页面无响应") {
         return false;
     }
 
+    if (taskData.video_refresh) {
+        if (taskData.video_refresh.resuming) return false;
+        sendToPython({
+            status: "error", task_id: taskId, action: taskData.task_action,
+            source: taskData.task_source, data: "", error: "原视频对话恢复后失联，任务未重新提交"
+        });
+        closeTabAndCleanup(taskId);
+        return false;
+    }
+
     const currentRetryCount = Number(taskData.crash_retry_count || 0);
     if (currentRetryCount >= MAX_TASK_TAB_CRASH_RETRY) {
         console.error(`❌ [Task: ${taskId}] 页面连续崩溃，已达到恢复上限: ${reason}`);
@@ -1251,9 +1261,10 @@ function getGeminiConversationPath(url) {
 
 const localGeminiVideoRefreshes = new Map();
 
-function refreshGeminiVideoReply(taskId, taskData, path, turnId) {
+function refreshGeminiVideoReply(taskId, taskData, conversationUrl, turnId) {
     const tabId = taskData.tab_id;
-    const refresh = { resuming: true };
+    const path = getGeminiConversationPath(conversationUrl);
+    const refresh = { resuming: true, conversationUrl };
     taskData.video_refresh = refresh;
     const isCurrent = () => (taskData.localTest ? localGeminiVideoRefreshes.get(tabId) : taskRegistry.get(taskId)) === taskData &&
         taskData.video_refresh === refresh && !taskData.execution_completed;
@@ -1304,32 +1315,71 @@ function refreshGeminiVideoReply(taskId, taskData, path, turnId) {
     };
 
     let sawLoading = false;
+    let returnedToConversation = false;
+
+    const returnToConversation = () => {
+        if (!isCurrent()) {
+            finish();
+            return;
+        }
+        if (returnedToConversation) {
+            fail("刷新后未回到原视频对话");
+            return;
+        }
+        returnedToConversation = true;
+        sawLoading = false;
+        chrome.tabs.update(tabId, { url: conversationUrl }, () => {
+            if (chrome.runtime.lastError) fail("无法打开原视频对话");
+        });
+    };
+
     function onTabUpdated(updatedTabId, info, tab) {
         if (updatedTabId !== tabId) return;
+        if (!isCurrent()) {
+            finish();
+            return;
+        }
         if (info.status === "loading") sawLoading = true;
         if (info.status !== "complete" || !sawLoading) return;
+        if (getGeminiConversationPath(tab?.url) !== path) {
+            returnToConversation();
+            return;
+        }
         clearTimeout(loadTimeout);
         chrome.tabs.onUpdated.removeListener(onTabUpdated);
-        if (getGeminiConversationPath(tab.url) === path) void connect();
-        else fail("刷新后未回到原视频对话");
+        void connect();
     }
 
-    const loadTimeout = setTimeout(() => fail("等待视频对话刷新超时"), 30000);
+    const loadTimeout = setTimeout(() => fail("等待原视频对话加载超时"), 30000);
     chrome.tabs.onUpdated.addListener(onTabUpdated);
     taskData.health_check_in_flight = false;
-    chrome.tabs.reload(tabId, {}, () => {
-        if (chrome.runtime.lastError) {
-            console.warn("视频页面刷新失败:", chrome.runtime.lastError.message);
+    chrome.tabs.get(tabId, tab => {
+        if (!isCurrent()) {
             finish();
+            return;
         }
+        if (chrome.runtime.lastError || !tab) {
+            fail("原视频任务标签页已不可用");
+            return;
+        }
+        if (getGeminiConversationPath(tab.url) !== path) {
+            returnToConversation();
+            return;
+        }
+        chrome.tabs.reload(tabId, {}, () => {
+            if (chrome.runtime.lastError) returnToConversation();
+        });
     });
 }
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === "refresh_gemini_video_reply") {
-        const path = getGeminiConversationPath(sender.tab?.url || sender.url);
+        const conversationUrl = [sender.tab?.url, sender.url].find(url => {
+            const path = getGeminiConversationPath(url);
+            return path && path === request.path;
+        });
         const tabId = sender.tab?.id;
-        if (!path || path !== request.path || typeof request.turnId !== "string" || !request.turnId ||
+        if (!conversationUrl || typeof request.turnId !== "string" || !request.turnId ||
             sender.frameId !== 0 || !Number.isInteger(tabId)) {
             sendResponse({ success: false });
             return false;
@@ -1345,7 +1395,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             const test = { tab_id: tabId, localTest: true, deadline_at: deadlineAt };
             localGeminiVideoRefreshes.set(tabId, test);
             sendResponse({ success: true });
-            refreshGeminiVideoReply(0, test, path, request.turnId);
+            refreshGeminiVideoReply(0, test, conversationUrl, request.turnId);
             return false;
         }
 
@@ -1360,7 +1410,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         console.log("视频回复持续空白，自动刷新原对话");
         sendResponse({ success: true });
-        refreshGeminiVideoReply(request.task_id, taskData, path, request.turnId);
+        refreshGeminiVideoReply(request.task_id, taskData, conversationUrl, request.turnId);
         return false;
     }
 
