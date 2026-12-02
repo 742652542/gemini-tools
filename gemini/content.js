@@ -163,7 +163,7 @@ function inspectModernVideoState(startTime, previousReplyKeys, turnId) {
 }
 
 const activeVideoReplyTasks = new Set();
-const VIDEO_BLANK_REFRESH_DELAY_MS = 5 * 60 * 1000;
+const VIDEO_BLANK_REFRESH_DELAY_MS = 10 * 60 * 1000;
 
 function getLatestGeminiVideoTurn() {
     const turn = document.querySelector('[data-testid="latest-turn-exchange"][id]');
@@ -800,6 +800,24 @@ async function getLatestReplyImages(task_id, { timeoutMs, previousReplies, moder
     }
 }
 
+function isImageDownloadNoticeVisible(control) {
+    return control?.isConnected && isVisibleElement(control) &&
+        !control.closest('[hidden], [aria-hidden="true"]') &&
+        window.getComputedStyle(control).visibility === 'visible';
+}
+
+function getImageDownloadNoticeControls() {
+    const controlSelector = 'button, [role="button"], label, a[href], [onclick], [tabindex]:not([tabindex="-1"])';
+    const controls = new Set(document.querySelectorAll('[aria-label="知道了"]'));
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (node.textContent.trim() !== '知道了') continue;
+        const element = node.parentElement;
+        if (element) controls.add(element.closest(controlSelector) || element);
+    }
+    return Array.from(controls).filter(isImageDownloadNoticeVisible);
+}
+
 async function downloadImage(task_id, modernOnly = false, previousReplies) {
     console.log("开始下载图片...");
     await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
@@ -833,6 +851,7 @@ async function downloadImage(task_id, modernOnly = false, previousReplies) {
             return true;
         };
 
+        const existingNoticeControls = new Set(getImageDownloadNoticeControls());
         if (!clickDownloadButton()) {
             console.warn("⚠️ 未找到图片下载按钮");
             return false;
@@ -840,14 +859,36 @@ async function downloadImage(task_id, modernOnly = false, previousReplies) {
 
         console.log("🚀 图片下载按钮已点击，等待拦截数据...");
         let retryCount = 1;
-        const retryTimer = setInterval(() => {
+        let closingNotice;
+        const retryTimer = setInterval(async () => {
             retryCount++;
+            if (retryCount >= 3) clearInterval(retryTimer);
+
+            if (!isImageDownloadNoticeVisible(closingNotice)) {
+                closingNotice = getImageDownloadNoticeControls()
+                    .find(control => !existingNoticeControls.has(control) && isUsableImageDownloadButton(control));
+                if (closingNotice) {
+                    closingNotice.click();
+                    console.log("已点击「知道了」，准备重试图片下载");
+                }
+            }
+
+            if (closingNotice) {
+                const deadline = Date.now() + 2000;
+                while (isImageDownloadNoticeVisible(closingNotice) && Date.now() < deadline) {
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                }
+                if (isImageDownloadNoticeVisible(closingNotice)) {
+                    console.warn("⚠️ 图片下载提示仍未关闭");
+                    return;
+                }
+            }
+
             if (clickDownloadButton()) {
                 console.log(`🔄 第 ${retryCount} 次点击图片下载按钮...`);
             } else {
                 console.warn(`⚠️ 第 ${retryCount} 次未找到图片下载按钮`);
             }
-            if (retryCount >= 3) clearInterval(retryTimer);
         }, 10000);
         return true;
     } catch (error) {
