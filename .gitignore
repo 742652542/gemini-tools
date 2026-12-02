@@ -2,3 +2,17 @@ config.json
 .idea/.gitignore
 .idea/php.xml
 .idea/vcs.xml
+
+# Local task data and Python cache
+__pycache__/
+/chatgpt_image_tasks/results/
+/chatgpt_image_tasks/running/
+/task_results/
+
+# Local files
+/config - 副本.json
+/docs/upload-cloud-proxy.md
+/requirements-upload-proxy.txt
+/sub2api_accounts_latest.json
+/sub2api_accounts_scheduler.py
+/test_s3_upload.py

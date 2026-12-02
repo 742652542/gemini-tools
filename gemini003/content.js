@@ -163,7 +163,7 @@ function inspectModernVideoState(startTime, previousReplyKeys, turnId) {
 }
 
 const activeVideoReplyTasks = new Set();
-const VIDEO_BLANK_REFRESH_DELAY_MS = 180000;
+const VIDEO_BLANK_REFRESH_DELAY_MS = 5 * 60 * 1000;
 
 function getLatestGeminiVideoTurn() {
     const turn = document.querySelector('[data-testid="latest-turn-exchange"][id]');
