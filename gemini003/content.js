@@ -209,6 +209,8 @@ function waitForVideoReady(timeoutMs = 900000, previousReplyKeys, { turnId, chec
         const startTime = Date.now();
         let settled = false;
         let lastLoggedStatus = "";
+        const clearWellbeingNotice = createWellbeingNoticeDismissal();
+        let clearingWellbeingNotice = false;
 
         const finish = (result) => {
             if (settled) return;
@@ -236,6 +238,12 @@ function waitForVideoReady(timeoutMs = 900000, previousReplyKeys, { turnId, chec
                 return;
             }
 
+            if (!clearingWellbeingNotice &&
+                isDownloadNoticeVisible(document.querySelector(WELLBEING_NOTICE_DISMISS_SELECTOR))) {
+                clearingWellbeingNotice = true;
+                void clearWellbeingNotice().catch(error => console.warn("无法关闭休息提示:", error))
+                    .finally(() => { clearingWellbeingNotice = false; });
+            }
             checkBlankReply?.();
             if (lastLoggedStatus !== "pending") {
                 console.log("🔄 视频任务仍在等待或生成中...");
@@ -800,7 +808,7 @@ async function getLatestReplyImages(task_id, { timeoutMs, previousReplies, moder
     }
 }
 
-function isImageDownloadNoticeVisible(control) {
+function isDownloadNoticeVisible(control) {
     return control?.isConnected && isVisibleElement(control) &&
         !control.closest('[hidden], [aria-hidden="true"]') &&
         window.getComputedStyle(control).visibility === 'visible';
@@ -815,7 +823,37 @@ function getImageDownloadNoticeControls() {
         const element = node.parentElement;
         if (element) controls.add(element.closest(controlSelector) || element);
     }
-    return Array.from(controls).filter(isImageDownloadNoticeVisible);
+    return Array.from(controls).filter(isDownloadNoticeVisible);
+}
+
+const WELLBEING_NOTICE_DISMISS_SELECTOR = 'digital-wellbeing-nudge button.dismiss-button';
+
+async function waitForDownloadNoticeToClose(notice) {
+    const deadline = Date.now() + 2000;
+    while (isDownloadNoticeVisible(notice) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (!isDownloadNoticeVisible(notice)) return true;
+
+    console.warn("⚠️ 下载提示仍未关闭");
+    return false;
+}
+
+function createWellbeingNoticeDismissal() {
+    let closingNotice;
+    return async () => {
+        if (!isDownloadNoticeVisible(closingNotice)) {
+            const dismiss = Array.from(document.querySelectorAll(WELLBEING_NOTICE_DISMISS_SELECTOR))
+                .find(isDownloadNoticeVisible);
+            if (!dismiss) return true;
+            if (!isUsableImageDownloadButton(dismiss)) return false;
+
+            closingNotice = dismiss.closest('mat-dialog-container, [role="dialog"]') || dismiss;
+            dismiss.click();
+            console.log("已点击「知道了」，关闭休息提示");
+        }
+        return waitForDownloadNoticeToClose(closingNotice);
+    };
 }
 
 async function downloadImage(task_id, modernOnly = false, previousReplies) {
@@ -851,20 +889,24 @@ async function downloadImage(task_id, modernOnly = false, previousReplies) {
             return true;
         };
 
-        const existingNoticeControls = new Set(getImageDownloadNoticeControls());
-        if (!clickDownloadButton()) {
-            console.warn("⚠️ 未找到图片下载按钮");
-            return false;
-        }
+        const clearWellbeingNotice = createWellbeingNoticeDismissal();
 
-        console.log("🚀 图片下载按钮已点击，等待拦截数据...");
+        const existingNoticeControls = new Set(getImageDownloadNoticeControls());
+        if (await clearWellbeingNotice()) {
+            if (!clickDownloadButton()) {
+                console.warn("⚠️ 未找到图片下载按钮");
+                return false;
+            }
+            console.log("🚀 图片下载按钮已点击，等待拦截数据...");
+        }
         let retryCount = 1;
         let closingNotice;
         const retryTimer = setInterval(async () => {
             retryCount++;
             if (retryCount >= 3) clearInterval(retryTimer);
+            if (!await clearWellbeingNotice()) return;
 
-            if (!isImageDownloadNoticeVisible(closingNotice)) {
+            if (!isDownloadNoticeVisible(closingNotice)) {
                 closingNotice = getImageDownloadNoticeControls()
                     .find(control => !existingNoticeControls.has(control) && isUsableImageDownloadButton(control));
                 if (closingNotice) {
@@ -873,16 +915,7 @@ async function downloadImage(task_id, modernOnly = false, previousReplies) {
                 }
             }
 
-            if (closingNotice) {
-                const deadline = Date.now() + 2000;
-                while (isImageDownloadNoticeVisible(closingNotice) && Date.now() < deadline) {
-                    await new Promise(resolve => setTimeout(resolve, 100));
-                }
-                if (isImageDownloadNoticeVisible(closingNotice)) {
-                    console.warn("⚠️ 图片下载提示仍未关闭");
-                    return;
-                }
-            }
+            if (closingNotice && !await waitForDownloadNoticeToClose(closingNotice)) return;
 
             if (clickDownloadButton()) {
                 console.log(`🔄 第 ${retryCount} 次点击图片下载按钮...`);
@@ -921,9 +954,10 @@ async function downloadVideo(task_id, replyKey) {
     console.log("开始触发视频下载...");
     await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
 
-    const downloadBtn = findVideoDownloadButton(replyKey);
+    const clearWellbeingNotice = createWellbeingNoticeDismissal();
+    const noticeCleared = await clearWellbeingNotice();
 
-    if (downloadBtn) {
+    if (!noticeCleared || findVideoDownloadButton(replyKey)) {
         console.log("🖱️ 找到'下载视频'按钮，准备触发拦截...");
 
         try {
@@ -956,14 +990,12 @@ async function downloadVideo(task_id, replyKey) {
             };
 
             // 触发点击；如果页面下载事件没有立即生效，每 10 秒补点一次，最多 3 次。
-            if (!clickDownloadButton()) return false;
+            if (await clearWellbeingNotice() && !clickDownloadButton()) return false;
             let retryCount = 1;
-            const retryTimer = setInterval(() => {
+            const retryTimer = setInterval(async () => {
                 retryCount++;
-                clickDownloadButton();
-                if (retryCount >= 3) {
-                    clearInterval(retryTimer);
-                }
+                if (retryCount >= 3) clearInterval(retryTimer);
+                if (await clearWellbeingNotice()) clickDownloadButton();
             }, 10000);
             return true;
         } catch (error) {
@@ -1843,9 +1875,11 @@ async function uploadGeminiAttachments(attachments, log, options = {}) {
     return results;
 }
 
-function showGeminiVideoTestResult(result) {
+async function showGeminiVideoTestResult(result) {
     const log = document.getElementById('status-log');
     const output = document.getElementById('gemini-test-output');
+    const clearWellbeingNotice = createWellbeingNoticeDismissal();
+    if (!await clearWellbeingNotice()) throw new Error('休息提示仍未关闭');
     const downloadButton = findVideoDownloadButton(result.videoReplyKey);
     const reply = downloadButton?.closest(GEMINI_MODERN_RESPONSE_SELECTOR) || downloadButton?.closest('message-content');
     const video = reply?.querySelector('video');
@@ -1863,7 +1897,11 @@ function showGeminiVideoTestResult(result) {
     }
     const download = document.createElement('button');
     download.textContent = '下载测试视频';
-    download.onclick = () => {
+    download.onclick = async () => {
+        if (!await clearWellbeingNotice()) {
+            log.innerText = '休息提示仍未关闭';
+            return;
+        }
         const current = findVideoDownloadButton(result.videoReplyKey);
         if (current) current.click();
         else log.innerText = '找不到本轮视频下载按钮';
@@ -1898,7 +1936,7 @@ async function typeAndSendTest(event) {
             '参考上传的图片，制作一段 9:16 的竖屏视频。保留蓝色背景，让金色圆形缓慢升起。请直接生成视频。',
             0, files, false, 'generate_video', 'Neon', false, '9:16', { localTest: true }
         );
-        showGeminiVideoTestResult(result);
+        await showGeminiVideoTestResult(result);
     } catch (error) {
         log.innerText = '测试失败：' + error.message;
         console.error('视频全流程测试失败', error);
