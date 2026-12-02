@@ -1124,6 +1124,9 @@ function findGeminiSendButton(root = document, canUse = () => true) {
 async function sendPrompt(text) {
     console.log("📝 输入文字并发送...");
     const newInputSelector = '[data-chat-composer-dock] [data-test-id="prompt-input"][contenteditable="true"]';
+    const clearWellbeingNotice = createWellbeingNoticeDismissal();
+    if (!await clearWellbeingNotice()) throw new Error("休息提示仍未关闭，无法发送");
+
     const inputBox = findGeminiPromptInput();
     if (!inputBox) throw new Error("找不到输入框");
 
@@ -1132,12 +1135,19 @@ async function sendPrompt(text) {
 
     const isNewComposer = inputBox.matches(newInputSelector);
     const canSend = button => isVisibleElement(button) &&
-        !button.matches(':disabled') && !button.closest('[hidden], [aria-hidden="true"], [aria-disabled="true"]');
+        !button.matches(':disabled') && !button.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]');
     await new Promise(resolve => setTimeout(resolve, 500));
 
     const deadline = Date.now() + 5000;
     let foundButton = false;
+    let noticeCleared = true;
     while (Date.now() < deadline) {
+        noticeCleared = await clearWellbeingNotice();
+        if (!noticeCleared) {
+            await new Promise(resolve => setTimeout(resolve, 200));
+            continue;
+        }
+
         const scope = isNewComposer
             ? document.querySelector(newInputSelector)?.closest('[data-chat-composer-dock]')
             : document;
@@ -1153,6 +1163,7 @@ async function sendPrompt(text) {
         await new Promise(resolve => setTimeout(resolve, 200));
     }
 
+    if (!noticeCleared) throw new Error("休息提示仍未关闭，无法发送");
     throw new Error(foundButton ? "发送按钮尚不可用" : "找不到发送按钮");
 }
 
