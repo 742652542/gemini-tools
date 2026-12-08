@@ -744,7 +744,7 @@ function findLatestImageReplyBlock(modernOnly = false, previousReplies) {
         .find(block => !previousReplies?.has(block) && getReplyBlockImages(block).length > 0) || null;
 }
 
-async function getLatestReplyImages(task_id, { timeoutMs, previousReplies, modernOnly = false } = {}) {
+async function getLatestReplyImages(task_id, { timeoutMs = 180000, previousReplies, modernOnly = false } = {}) {
     await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
 
     const responseBlocks = getImageReplyBlocks(modernOnly);
@@ -1805,7 +1805,7 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
 
         if (action === "generate_image") {
             const imageResult = await getLatestReplyImages(task_id,
-                waitForNewImage ? { timeoutMs: 240000, previousReplies, modernOnly: modernImageFlow } : undefined);
+                waitForNewImage ? { previousReplies, modernOnly: modernImageFlow } : undefined);
             if (imageResult.status === "error") {
                 throw new Error(imageResult.data || "show-生成图片失败,请重试。"); // 直接抛出错误文字
             } else if (imageResult.status === "success") {
