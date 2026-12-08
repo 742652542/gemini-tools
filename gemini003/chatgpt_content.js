@@ -1810,7 +1810,7 @@ function createPanel() {
         <div style="position:fixed; bottom:80px; right:20px; z-index:99999; background:#202124; padding:15px; border-radius:8px; border:1px solid #5f6368; color:white; font-family:sans-serif; width:240px; box-shadow:0 4px 12px rgba(0,0,0,0.5);">
             <h3 style="margin:0 0 10px 0; font-size:14px; color:#e8eaed;">ChatGPT 全自动机器人</h3>
             <button id="btn-test" style="width:100%; padding:8px; background:#8ab4f8; border:none; border-radius:4px; cursor:pointer; color:#202124; font-weight:bold;">⚡ 运行图片上传测试</button>
-            <button id="btn-work-check" style="width:100%; margin-top:8px; padding:8px; background:#a8dab5; border:none; border-radius:4px; cursor:pointer; color:#202124; font-weight:bold;">🧪 运行 Work 定时检查</button>
+            <button id="btn-work-check" style="width:100%; margin-top:8px; padding:8px; background:#a8dab5; border:none; border-radius:4px; cursor:pointer; color:#202124; font-weight:bold;">🧪 运行 Work 检查</button>
             <button id="btn-library-cleanup" style="width:100%; margin-top:8px; padding:8px; background:#f28b82; border:none; border-radius:4px; cursor:pointer; color:#202124; font-weight:bold;">🗑️ 清理存储</button>
             <div id="status-log" style="margin-top:10px; font-size:12px; color:#9aa0a6;">就绪</div>
         </div>
@@ -1830,7 +1830,7 @@ function createPanel() {
   if (workCheckButton) {
     workCheckButton.onclick = () => {
       const log = document.getElementById('status-log');
-      if (log) log.innerText = '⏳ 正在触发 Work 定时检查...';
+      if (log) log.innerText = '⏳ 正在运行 Work 检查...';
       chrome.runtime.sendMessage({ action: 'run_chatgpt_work_check' }, (response) => {
         if (chrome.runtime.lastError) {
           if (log) log.innerText = `❌ 触发失败: ${chrome.runtime.lastError.message}`;

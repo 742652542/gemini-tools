@@ -22,7 +22,7 @@ let preloadHealthCheckFailures = 0;
 let preloadHealthCheckInFlight = false;
 // 独立于标签页清理状态，避免每次重建都把连续失败次数清零。
 let preloadConsecutiveFailures = 0;
-const ENABLE_PRELOAD = !DEBUG_STATUS;
+let preloadEnabled = false;
 const ENABLE_USAGE_POLLING = !DEBUG_STATUS;
 const PRELOAD_PREPARE_TIMEOUT = 20000;
 const PRELOAD_MAX_CONSECUTIVE_FAILURES = 3;
@@ -38,6 +38,7 @@ const CHATGPT_RETRYABLE_ERRORS = [
     "找不到可点击的发送按钮",
     "找不到 ChatGPT 输入框"
 ];
+const GEMINI_PRELOAD_RESULT_URL = "https://ixspy.com/api/gemini/t-result";
 const GEMINI_USAGE_URL = "https://gemini.google.com/usage";
 const GEMINI_USAGE_POST_URL = "https://ixspy.com/api/gemini/receive-line-info";
 const GEMINI_USAGE_INTERVAL_MS = 5 * 60 * 1000;
@@ -50,7 +51,6 @@ const CHATGPT_LIBRARY_CLEANUP_URL = "https://chatgpt.com/space?tab=all";
 const CHATGPT_LIBRARY_CLEANUP_ROUNDS = 2;
 const CHATGPT_LIBRARY_CLEANUP_TIMEOUT = 6 * 60 * 1000;
 const CHATGPT_LIBRARY_CLEANUP_SETTLE_DELAY = 5000;
-const CHATGPT_WORK_CHECK_INTERVAL_TICKS = 36;
 const CHATGPT_WORK_CHECK_TIMEOUT = 5 * 60 * 1000;
 const CHATGPT_WORK_CHECK_PROMPTS = [
     "帮我看一下当前热门的新闻",
@@ -105,7 +105,6 @@ let usageCollectionInProgress = false;
 let usageTabId = null;
 let usageLoadListener = null;
 let usageTimeoutId = null;
-let chatgptWorkCheckTickCount = 0;
 let chatgptWorkCheckSequence = 0;
 let chatgptWorkCheckInProgress = false;
 let chatgptWorkCheckTabId = null;
@@ -380,7 +379,7 @@ async function runChatgptWorkCheck() {
     }
 
     if (hasRunningChatgptTask()) {
-        console.log("[ChatGPT Work Check] 当前有 ChatGPT 任务执行中，延后到下个 5 分钟检查");
+        console.log("[ChatGPT Work Check] 当前有 ChatGPT 任务执行中，跳过检查");
         return { success: false, skipped: true, reason: "当前有 ChatGPT 任务执行中" };
     }
 
@@ -427,7 +426,7 @@ async function runChatgptWorkCheck() {
             const libraryCleanupResult = await libraryCleanupPromise;
             if (workCheckResult) workCheckResult.libraryCleanup = libraryCleanupResult;
             if (!libraryCleanupResult.success) {
-                console.warn("[ChatGPT Library Cleanup] 定时清理未完成:", libraryCleanupResult);
+                console.warn("[ChatGPT Library Cleanup] 清理未完成:", libraryCleanupResult);
             }
         }
         cleanupChatgptWorkCheck();
@@ -436,19 +435,6 @@ async function runChatgptWorkCheck() {
 
 function sleepForChatgptWorkCheck(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function maybeRunChatgptWorkCheck() {
-    chatgptWorkCheckTickCount += 1;
-    if (chatgptWorkCheckTickCount < CHATGPT_WORK_CHECK_INTERVAL_TICKS) return;
-
-    if (hasRunningChatgptTask()) {
-        console.log("[ChatGPT Work Check] 已到 180 分钟，但 ChatGPT 任务正在执行，保留下次重试");
-        return;
-    }
-
-    chatgptWorkCheckTickCount = 0;
-    runChatgptWorkCheck();
 }
 
 function requestUsageSnapshot(tabId) {
@@ -542,12 +528,7 @@ function openUsageTabAndCollect() {
     });
 }
 
-function runUsageCollection(options = {}) {
-    const allowChatgptWorkCheck = options.allowChatgptWorkCheck !== false;
-    if (allowChatgptWorkCheck) {
-        maybeRunChatgptWorkCheck();
-    }
-
+function runUsageCollection() {
     console.log(`[Usage] 触发轮询检查, inProgress=${usageCollectionInProgress}, taskCount=${taskRegistry.size}`);
     if (usageCollectionInProgress) {
         console.log("[Usage] 已有采集进行中，跳过本轮");
@@ -571,8 +552,8 @@ function startUsagePolling() {
         clearInterval(usagePollingTimer);
     }
 
-    console.log("[Usage] 启动 usage 轮询：Gemini 立即执行一次，之后每 5 分钟一次；ChatGPT Work 检查每 12 轮执行一次");
-    runUsageCollection({ allowChatgptWorkCheck: false });
+    console.log("[Usage] 启动 usage 轮询：Gemini 立即执行一次，之后每 5 分钟一次");
+    runUsageCollection();
     usagePollingTimer = setInterval(() => runUsageCollection(), GEMINI_USAGE_INTERVAL_MS);
 }
 
@@ -631,8 +612,33 @@ function clearPreloadTab() {
     }
 }
 
+async function initializePreload() {
+    if (DEBUG_STATUS) return;
+
+    try {
+        const response = await fetch(GEMINI_PRELOAD_RESULT_URL, {
+            cache: "no-store",
+            signal: AbortSignal.timeout(5000)
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        const result = await response.json();
+        if (result === false || result === "false") {
+            console.log("[Preload] 远端开关已关闭预加载");
+            return;
+        }
+    } catch (error) {
+        console.warn("[Preload] 无法读取远端开关，继续使用默认预加载设置:", error);
+    }
+
+    preloadEnabled = true;
+    if (socket?.readyState === WebSocket.OPEN) {
+        schedulePreloadRestore();
+    }
+}
+
 function schedulePreloadRestore(delay = 500) {
-    if (!ENABLE_PRELOAD || preloadConsecutiveFailures >= PRELOAD_MAX_CONSECUTIVE_FAILURES) return;
+    if (!preloadEnabled || preloadConsecutiveFailures >= PRELOAD_MAX_CONSECUTIVE_FAILURES) return;
 
     if (preloadRestoreTimer) {
         clearTimeout(preloadRestoreTimer);
@@ -657,7 +663,7 @@ function handlePreloadFailure(reason, error) {
 }
 
 function restorePreloadAfterTaskSuccess() {
-    if (!ENABLE_PRELOAD || preloadConsecutiveFailures === 0) return;
+    if (!preloadEnabled || preloadConsecutiveFailures === 0) return;
 
     preloadConsecutiveFailures = 0;
     console.log("✅ [Preload] 任务执行成功，已清零连续失败次数并恢复自动预加载");
@@ -665,7 +671,7 @@ function restorePreloadAfterTaskSuccess() {
 }
 
 function canReusePreloadForTask(task) {
-    if (!ENABLE_PRELOAD) return false;
+    if (!preloadEnabled) return false;
 
     return isGeminiImageTask(task) && preloadState === "ready" && !!preloadTabId;
 }
@@ -708,7 +714,7 @@ function startPreloadPrepare(attemptId, attemptTabId, loadListener) {
 }
 
 function ensurePreloadTab() {
-    if (!ENABLE_PRELOAD || preloadConsecutiveFailures >= PRELOAD_MAX_CONSECUTIVE_FAILURES) return;
+    if (!preloadEnabled || preloadConsecutiveFailures >= PRELOAD_MAX_CONSECUTIVE_FAILURES) return;
 
     if (preloadState === "preparing" || preloadState === "ready") return;
 
@@ -832,6 +838,7 @@ function cleanupConnection() {
 setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
 setInterval(monitorManagedTabs, TAB_HEALTH_CHECK_INTERVAL);
 
+initializePreload();
 connectWebSocket();
 startUsagePolling();
 
@@ -856,7 +863,7 @@ async function handleGenerateTask(task) {
         }
     }
 
-    if (ENABLE_PRELOAD && preloadTabId) {
+    if (preloadEnabled && preloadTabId) {
         console.log(`🧹 [Task: ${taskId}] 当前任务不复用预加载页，先关闭预加载 Tab`);
         clearPreloadTab();
     }
