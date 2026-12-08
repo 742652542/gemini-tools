@@ -269,7 +269,7 @@ function waitForVideoReady(timeoutMs = 900000, previousReplyKeys, { turnId, chec
 /**
  * 等待回答生成完成 (监听 DOM 按钮 - 适用于文本和图片)
  */
-function waitForReplyComplete(timeoutMs = 240000) {
+function waitForReplyComplete(timeoutMs = 240000, previousImageReplies) {
     return new Promise((resolve) => {
         console.log("⏳ [3/5] 监听回答生成中...");
         
@@ -277,6 +277,7 @@ function waitForReplyComplete(timeoutMs = 240000) {
         const startTime = Date.now();
 
         const observer = new MutationObserver(() => {
+            if (completeTextOnlyImageReply()) return;
         
             // 生成中的按钮
             const generateBtn = document.querySelector('button[aria-label="Stop generating"]') || 
@@ -338,6 +339,18 @@ function waitForReplyComplete(timeoutMs = 240000) {
             console.warn("⚠️ 等待回答超时");
             resolve(false);
         }, timeoutMs);
+
+        function completeTextOnlyImageReply() {
+            if (!previousImageReplies) return false;
+            const latest = getImageReplyBlocks().at(-1);
+            if (!latest || previousImageReplies.has(latest) || !isGeminiTextOnlyImageReply(latest)) return false;
+            observer.disconnect();
+            clearTimeout(timer);
+            resolve(true);
+            return true;
+        }
+
+        completeTextOnlyImageReply();
     });
 }
 
@@ -690,20 +703,28 @@ function getImageReplyBlocks(modernOnly = false) {
     return getModernReplyBlocks();
 }
 
+function isGeminiTextOnlyImageReply(block) {
+    const settled = block.matches(GEMINI_MODERN_RESPONSE_SELECTOR)
+        ? block.getAttribute('data-turn-status') === 'settled'
+        : block.querySelector('.markdown[aria-busy="false"]');
+    return Boolean(settled) &&
+        /^我只会生成文本[，,]\s*你提出的问题超出了我的程序逻辑范畴[。.]?$/.test(getReplyBlockText(block));
+}
+
 async function findLatestUsableReplyBlock(timeoutMs = 60000, previousReplies, modernOnly = false) {
     const startTime = Date.now();
     let latestNonEmptyBlock = null;
 
     while (Date.now() - startTime < timeoutMs) {
-        const responseBlocks = getImageReplyBlocks(modernOnly).reverse();
+        const responseBlocks = getImageReplyBlocks(modernOnly).reverse()
+            .filter(block => !previousReplies?.has(block));
 
         for (const block of responseBlocks) {
-            if (previousReplies?.has(block)) continue;
             if (block.matches(GEMINI_MODERN_RESPONSE_SELECTOR) && block.getAttribute('data-turn-status') !== 'settled') continue;
             const images = getReplyBlockImages(block);
             const textContent = getReplyBlockText(block);
 
-            if (images.length > 0) {
+            if (images.length > 0 || (block === responseBlocks[0] && isGeminiTextOnlyImageReply(block))) {
                 return block;
             }
 
@@ -1351,16 +1372,40 @@ async function waitForModeMenuItems(timeoutMs = 5000) {
     return [];
 }
 
-async function waitForGeminiPopupItems(trigger) {
+async function waitForGeminiPopupItems(trigger, fallbackMenuSelector) {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
         const menuId = trigger.getAttribute('aria-controls');
-        const menu = menuId && document.getElementById(menuId);
+        const menu = (menuId && document.getElementById(menuId)) ||
+            (fallbackMenuSelector && Array.from(document.querySelectorAll(fallbackMenuSelector)).find(isVisibleElement));
         const items = menu && Array.from(menu.querySelectorAll('[role^="menuitem"], [role="option"], button')).filter(isVisibleElement);
         if (items?.length) return items;
         await new Promise(r => setTimeout(r, 200));
     }
     return [];
+}
+
+async function selectGeminiImageAspectRatio(ratio) {
+    if (typeof ratio !== 'string' || !ratio.trim()) return;
+    const trigger = Array.from(document.querySelectorAll('input-companion-chip button[aria-haspopup="menu"]'))
+        .find(button => isVisibleElement(button) && !button.disabled && button.getAttribute('aria-disabled') !== 'true' &&
+            (button.querySelector('mat-icon[data-mat-icon-name="aspect_ratio"]') ||
+                /^\d+:\d+$/.test(getMenuItemText(button))));
+    if (!trigger) return;
+
+    try {
+        if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
+        const items = await waitForGeminiPopupItems(trigger,
+            '.cdk-overlay-pane [role="menu"][aria-label="宽高比"], .cdk-overlay-pane [role="menu"][aria-label="Aspect ratio" i]');
+        const item = items.find(option => option.getAttribute('role') === 'menuitemradio' &&
+            option.getAttribute('aria-disabled') !== 'true' &&
+            (option.getAttribute('aria-label') || getMenuItemText(option)).trim() === ratio.trim());
+        if (item && item.getAttribute('aria-checked') !== 'true') item.click();
+    } catch (error) {
+        console.warn('⚠️ 图片宽高比选择失败，继续发送任务', error);
+    } finally {
+        if (trigger.getAttribute('aria-expanded') === 'true') trigger.click();
+    }
 }
 
 async function selectGeminiVideoRatioFromPopup(trigger, targetRatio) {
@@ -1641,7 +1686,7 @@ async function prepareGeminiImagePreload() {
 // 5. 流程编排 (测试入口)
 // ==========================================
 
-async function typeAndSend(text = "根据图片，生成一张有年代感的图片", task_id = 0, image=[], is_continue = false, action = "generate_image", model = "Pro", usePreloadedTab = false, targetRatio = "9:16", { localTest = false, resumeVideo } = {}) {
+async function typeAndSend(text = "根据图片，生成一张有年代感的图片", task_id = 0, image=[], is_continue = false, action = "generate_image", model = "Pro", usePreloadedTab = false, targetRatio = "9:16", { localTest = false, resumeVideo, ratios } = {}) {
     const log = document.getElementById('status-log');
     if(log) log.innerText = `🚀 任务启动: ${task_id} (${action})`;
     let urlId = null;
@@ -1699,12 +1744,13 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             await new Promise(r => setTimeout(r, 5000));
             const usesModernComposer = Boolean(document.querySelector('[data-chat-composer-dock] [data-test-id="prompt-input"]'));
             modernImageFlow = action === "generate_image" && usesModernComposer;
+            if (action === "generate_image" && ratios) await selectGeminiImageAspectRatio(ratios);
             if (action === "generate_video" && usesModernComposer) {
                 previousVideoReplyKeys = new Set(getModernReplyBlocks().map(getModernVideoReplyKey));
                 checkBlankReply = watchForBlankVideoReply(task_id, getLatestGeminiVideoTurn()?.id, localTest);
             }
             waitForNewImage = action === "generate_image" && (localTest || modernImageFlow);
-            previousReplies = waitForNewImage ? new Set(getImageReplyBlocks(modernImageFlow)) : undefined;
+            previousReplies = action === "generate_image" ? new Set(getImageReplyBlocks(modernImageFlow)) : undefined;
             await sendPrompt(text);
             checkBlankReply?.();
 
@@ -1740,7 +1786,7 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             }
         } else if (!waitForNewImage) {
             // 旧版图片和文本使用常规监听
-            is_finnal = await waitForReplyComplete();
+            is_finnal = await waitForReplyComplete(undefined, previousReplies);
         }
 
         const currentUrl = window.location.href;
@@ -1922,13 +1968,34 @@ async function showGeminiVideoTestResult(result) {
     if (result.uploadResults.length) console.table(result.uploadResults);
 }
 
+function setGeminiTestButtonsDisabled(disabled) {
+    document.getElementById('btn-test-image').disabled = disabled;
+    document.getElementById('btn-test-video').disabled = disabled;
+}
+
 async function typeAndSendTest(event) {
-    const button = event.currentTarget;
+    const action = event.currentTarget.dataset.action;
     const log = document.getElementById('status-log');
     const output = document.getElementById('gemini-test-output');
-    button.disabled = true;
+    setGeminiTestButtonsDisabled(true);
     try {
         output.replaceChildren();
+        if (action === 'generate_image') {
+            const result = await typeAndSend(
+                '生成一张 3:4 的竖版图片，蓝色背景中央有一个金色圆形。请直接生成图片。',
+                0, [], false, 'generate_image', 'Neon', false, undefined, { localTest: true, ratios: '3:4' }
+            );
+            for (const source of result.images) {
+                const preview = document.createElement('img');
+                preview.src = source;
+                preview.alt = '测试生成的图片';
+                preview.style.cssText = 'display:block;max-width:100%;max-height:240px;margin-top:8px';
+                output.append(preview);
+            }
+            log.innerText = `✅ 已取得 ${result.images.length} 张测试图片。`;
+            return;
+        }
+
         log.innerText = '正在准备视频参考图…';
         const canvas = document.createElement('canvas');
         canvas.width = 256;
@@ -1950,9 +2017,9 @@ async function typeAndSendTest(event) {
         await showGeminiVideoTestResult(result);
     } catch (error) {
         log.innerText = '测试失败：' + error.message;
-        console.error('视频全流程测试失败', error);
+        console.error('Gemini 测试失败', error);
     } finally {
-        button.disabled = false;
+        setGeminiTestButtonsDisabled(false);
     }
 }
 
@@ -1969,16 +2036,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             return false;
         }
         if (!activeVideoReplyTasks.has(task_id)) {
-            if (localTest && !document.getElementById('btn-test')) createPanel();
+            if (localTest) {
+                createPanel();
+                setGeminiTestButtonsDisabled(true);
+            }
             const resumedTask = typeAndSend(undefined, task_id, undefined, false, "generate_video", undefined, false, undefined, {
                 localTest, resumeVideo: { turnId, remainingMs }
             });
             if (localTest) {
-                const button = document.getElementById('btn-test');
-                button.disabled = true;
                 void resumedTask.then(showGeminiVideoTestResult).catch(error => {
                     document.getElementById('status-log').innerText = '测试失败：' + error.message;
-                }).finally(() => { button.disabled = false; });
+                }).finally(() => { setGeminiTestButtonsDisabled(false); });
             }
         }
         sendResponse({ success: true });
@@ -1990,7 +2058,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         console.log("⌨️ [Content] 收到任务ID:", request.task_id);
         console.log("⌨️ [Content] 收到任务类型:", request.task_action, "模型:", request.task_model);
         (async () => {
-        await typeAndSend(request.text, request.task_id, request.image, request.is_continue, request.task_action, request.task_model, !!request.use_preloaded_tab, request.targetRatio || "9:16");
+            await typeAndSend(request.text, request.task_id, request.image, request.is_continue, request.task_action,
+                request.task_model, !!request.use_preloaded_tab, request.targetRatio || "9:16", { ratios: request.ratios });
             sendResponse({ success: true });
         })();
         return true;
@@ -2016,33 +2085,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 // 6. UI 控制面板
 // ==========================================
 function createPanel() {
+    if (document.getElementById('gemini-test-panel')) return;
     const div = document.createElement('div');
+    div.id = 'gemini-test-panel';
+    const buttonStyle = 'width:100%;padding:8px;background:#8ab4f8;border:none;border-radius:4px;cursor:pointer;color:#202124;font-weight:bold';
     div.innerHTML = `
         <div style="position:fixed; bottom:80px; right:20px; z-index:99999; background:#202124; padding:15px; border-radius:8px; border:1px solid #5f6368; color:white; font-family:sans-serif; width:220px; box-shadow:0 4px 12px rgba(0,0,0,0.5);">
-            <h3 style="margin:0 0 10psx 0; font-size:14px; color:#e8eaed;">Gemini 全自动机器人</h3>
-            <div id="status-log" style="margin-top:10px; font-size:12px; color:#9aa0a6;">就绪</div>
-        </div>
-    `;
-    document.body.appendChild(div);
-}
-
-
-function createPanel() {
-    const div = document.createElement('div');
-    div.innerHTML = `
-        <div style="position:fixed; bottom:80px; right:20px; z-index:99999; background:#202124; padding:15px; border-radius:8px; border:1px solid #5f6368; color:white; font-family:sans-serif; width:220px; box-shadow:0 4px 12px rgba(0,0,0,0.5);">
-            <h3 style="margin:0 0 10psx 0; font-size:14px; color:#e8eaed;">Gemini 全自动机器人</h3>
-            <button id="btn-test" style="width:100%; padding:8px; background:#8ab4f8; border:none; border-radius:4px; cursor:pointer; color:#202124; font-weight:bold;">⚡ 运行全流程测试</button>
+            <h3 style="margin:0 0 10px 0; font-size:14px; color:#e8eaed;">Gemini 全自动机器人</h3>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                <button type="button" id="btn-test-image" data-action="generate_image" style="${buttonStyle}">测试图片</button>
+                <button type="button" id="btn-test-video" data-action="generate_video" style="${buttonStyle}">测试视频</button>
+            </div>
             <div id="gemini-test-output" style="max-height:260px;overflow-y:auto"></div>
            
             <div id="status-log" style="margin-top:10px; font-size:12px; color:#9aa0a6;">就绪</div>
         </div>
     `;
     document.body.appendChild(div);
-    document.getElementById('btn-test').onclick = typeAndSendTest;
+    document.getElementById('btn-test-image').onclick = typeAndSendTest;
+    document.getElementById('btn-test-video').onclick = typeAndSendTest;
 }
 
 // 启动面板
-setTimeout(() => {
-    if (!document.getElementById('btn-test')) createPanel();
-}, 2000);
+setTimeout(createPanel, 2000);

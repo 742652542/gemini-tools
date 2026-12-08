@@ -1147,6 +1147,7 @@ function registerTaskTabAndDispatch(task, tabId, waitForLoad = true, isPreloadRe
                 task_action: task.action,
                 task_model: task.model,
                 targetRatio: task.targetRatio,
+                ...(task.ratios ? { ratios: task.ratios } : {}),
                 source: taskSource,
                 chat_surface: task.chat_surface,
                 use_preloaded_tab: isPreloadReuse

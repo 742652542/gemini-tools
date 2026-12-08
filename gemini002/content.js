@@ -78,7 +78,7 @@ function inspectVideoState(startTime) {
     const compactTextContent = textContent.replace(/\s+/g, '');
 
     const downloadBtn = lastBlock.querySelector('button[aria-label="下载视频"]') ||
-                        lastBlock.querySelector('button[aria-label="Download video"]');
+        lastBlock.querySelector('button[aria-label="Download video"]');
     const videoEl = lastBlock.querySelector('video');
 
     const isDownloadReady = downloadBtn &&
@@ -95,7 +95,7 @@ function inspectVideoState(startTime) {
     }
 
     const stopBtn = document.querySelector('button[aria-label="Stop generating"]') ||
-                    document.querySelector('button[aria-label="停止生成"]');
+        document.querySelector('button[aria-label="停止生成"]');
 
     const isGenerating = stopBtn ||
         textContent.includes("正在生成视频") ||
@@ -114,11 +114,11 @@ function inspectVideoState(startTime) {
     }
 
     const sendBtn = findGeminiSendButton() ||
-                    document.querySelector('button[aria-label*="麦克风"]') ||
-                    document.querySelector('button[aria-label*="microphone" i]') ||
-                    document.querySelector('button[aria-label*="语音输入"]') ||
-                    document.querySelector('button[aria-label*="voice input" i]') ||
-                    document.querySelector('button[aria-label^="dictate" i]');
+        document.querySelector('button[aria-label*="麦克风"]') ||
+        document.querySelector('button[aria-label*="microphone" i]') ||
+        document.querySelector('button[aria-label*="语音输入"]') ||
+        document.querySelector('button[aria-label*="voice input" i]') ||
+        document.querySelector('button[aria-label^="dictate" i]');
 
     const hasFinalText = rawText.trim().length > 0;
     const enoughTimePassed = Date.now() - startTime > 3000;
@@ -140,10 +140,10 @@ function findModernVideoDownloadButton(block) {
     if (!video || !(video.currentSrc || video.getAttribute('src') || video.querySelector('source[src]'))) return null;
 
     const button = block.querySelector('button[data-test-id="download-button"][aria-label="下载视频"], ' +
-        'button[data-test-id="download-button"][aria-label="Download video" i]') ||
+            'button[data-test-id="download-button"][aria-label="Download video" i]') ||
         block.querySelector('button[aria-label="下载视频"], button[aria-label="Download video" i]');
     return button && !button.matches(':disabled') &&
-        !button.closest('[aria-disabled="true"], [hidden], [inert]') ? button : null;
+    !button.closest('[aria-disabled="true"], [hidden], [inert]') ? button : null;
 }
 
 function inspectModernVideoState(startTime, previousReplyKeys, turnId) {
@@ -269,28 +269,29 @@ function waitForVideoReady(timeoutMs = 900000, previousReplyKeys, { turnId, chec
 /**
  * 等待回答生成完成 (监听 DOM 按钮 - 适用于文本和图片)
  */
-function waitForReplyComplete(timeoutMs = 240000) {
+function waitForReplyComplete(timeoutMs = 240000, previousImageReplies) {
     return new Promise((resolve) => {
         console.log("⏳ [3/5] 监听回答生成中...");
-        
+
         // 标记开始时间
         const startTime = Date.now();
 
         const observer = new MutationObserver(() => {
-        
+            if (completeTextOnlyImageReply()) return;
+
             // 生成中的按钮
-            const generateBtn = document.querySelector('button[aria-label="Stop generating"]') || 
-                document.querySelector('button[aria-label="停止生成"]');    
+            const generateBtn = document.querySelector('button[aria-label="Stop generating"]') ||
+                document.querySelector('button[aria-label="停止生成"]');
 
             if(!generateBtn && (Date.now() - startTime > 3000)){
                 let isComplete = false;
                 // 查找可以判断为完成的按钮
                 const sendBtn = findGeminiSendButton() ||
-                                document.querySelector('button[aria-label*="麦克风"]') ||
-                                document.querySelector('button[aria-label*="microphone" i]') ||
-                                document.querySelector('button[aria-label*="语音输入"]') ||
-                                document.querySelector('button[aria-label*="voice input" i]') ||
-                                document.querySelector('button[aria-label^="dictate" i]');
+                    document.querySelector('button[aria-label*="麦克风"]') ||
+                    document.querySelector('button[aria-label*="microphone" i]') ||
+                    document.querySelector('button[aria-label*="语音输入"]') ||
+                    document.querySelector('button[aria-label*="voice input" i]') ||
+                    document.querySelector('button[aria-label^="dictate" i]');
                 if (sendBtn) {
                     isComplete = true;
                 }else{
@@ -298,12 +299,12 @@ function waitForReplyComplete(timeoutMs = 240000) {
                     const responseBlocks = document.querySelectorAll('message-content');
                     const lastBlock = responseBlocks[responseBlocks.length - 1];
                     const imageDownloadBtn = findImageDownloadButton(lastBlock);
-        
+
                     const isImageDownloadReady = imageDownloadBtn &&
                         !imageDownloadBtn.disabled &&
                         imageDownloadBtn.getAttribute('aria-disabled') !== 'true' &&
                         !imageDownloadBtn.closest('[aria-disabled="true"]');
-                        
+
                     if (isImageDownloadReady) {
                         isComplete = true
                     }
@@ -328,7 +329,7 @@ function waitForReplyComplete(timeoutMs = 240000) {
                 }
             }else{
                 console.log('还在生成中，继续等待。')
-            } 
+            }
         });
 
         observer.observe(document.body, { childList: true, subtree: true });
@@ -338,6 +339,18 @@ function waitForReplyComplete(timeoutMs = 240000) {
             console.warn("⚠️ 等待回答超时");
             resolve(false);
         }, timeoutMs);
+
+        function completeTextOnlyImageReply() {
+            if (!previousImageReplies) return false;
+            const latest = getImageReplyBlocks().at(-1);
+            if (!latest || previousImageReplies.has(latest) || !isGeminiTextOnlyImageReply(latest)) return false;
+            observer.disconnect();
+            clearTimeout(timer);
+            resolve(true);
+            return true;
+        }
+
+        completeTextOnlyImageReply();
     });
 }
 
@@ -385,8 +398,8 @@ function convertImgToCanvasBase64(url) {
         const img = new Image();
         // 关键1：开启跨域匿名模式。Google 图片服务器允许匿名访问，且 header 为 *
         // 这样设置后，Canvas 就不会被污染（Tainted）
-        img.crossOrigin = "anonymous"; 
-        
+        img.crossOrigin = "anonymous";
+
         img.onload = () => {
             try {
                 const canvas = document.createElement('canvas');
@@ -410,7 +423,7 @@ function convertImgToCanvasBase64(url) {
 
         // 关键2：赋值 URL 触发加载 (通常会命中浏览器缓存)
         img.src = url;
-        
+
         // 超时保护
         setTimeout(() => resolve(null), 3000);
     });
@@ -451,29 +464,29 @@ async function imageUrlToBase64(url) {
 
             // 发送给 Background，让它去开 Tab
             chrome.runtime.sendMessage(
-            {
-                action: "downloadImageViaTab",
-                url: url,
-            },
-            (response) => {
-                // 错误处理
-                if (chrome.runtime.lastError) {
-                console.warn("通信错误:", chrome.runtime.lastError.message);
-                resolve(null);
-                return;
-                }
+                {
+                    action: "downloadImageViaTab",
+                    url: url,
+                },
+                (response) => {
+                    // 错误处理
+                    if (chrome.runtime.lastError) {
+                        console.warn("通信错误:", chrome.runtime.lastError.message);
+                        resolve(null);
+                        return;
+                    }
 
-                if (response && response.success) {
-                console.log("✅ Tab 抓取成功!");
-                resolve(response.data);
-                } else {
-                console.warn(
-                    "❌ Tab 抓取失败:",
-                    response ? response.error : "未知错误"
-                );
-                resolve(null);
+                    if (response && response.success) {
+                        console.log("✅ Tab 抓取成功!");
+                        resolve(response.data);
+                    } else {
+                        console.warn(
+                            "❌ Tab 抓取失败:",
+                            response ? response.error : "未知错误"
+                        );
+                        resolve(null);
+                    }
                 }
-            }
             );
         });
 
@@ -514,11 +527,11 @@ function ensureImageLoaded(img, timeoutMs = 30000) {
                 setTimeout(check, 500); // 每 500ms 轮询一次
             }
         };
-        
+
         // 同时也监听事件作为补充
         img.addEventListener('load', () => { if (img.naturalWidth > 0) resolve(true); }, { once: true });
         img.addEventListener('error', () => resolve(false), { once: true });
-        
+
         check();
     });
 }
@@ -690,20 +703,28 @@ function getImageReplyBlocks(modernOnly = false) {
     return getModernReplyBlocks();
 }
 
+function isGeminiTextOnlyImageReply(block) {
+    const settled = block.matches(GEMINI_MODERN_RESPONSE_SELECTOR)
+        ? block.getAttribute('data-turn-status') === 'settled'
+        : block.querySelector('.markdown[aria-busy="false"]');
+    return Boolean(settled) &&
+        /^我只会生成文本[，,]\s*你提出的问题超出了我的程序逻辑范畴[。.]?$/.test(getReplyBlockText(block));
+}
+
 async function findLatestUsableReplyBlock(timeoutMs = 60000, previousReplies, modernOnly = false) {
     const startTime = Date.now();
     let latestNonEmptyBlock = null;
 
     while (Date.now() - startTime < timeoutMs) {
-        const responseBlocks = getImageReplyBlocks(modernOnly).reverse();
+        const responseBlocks = getImageReplyBlocks(modernOnly).reverse()
+            .filter(block => !previousReplies?.has(block));
 
         for (const block of responseBlocks) {
-            if (previousReplies?.has(block)) continue;
             if (block.matches(GEMINI_MODERN_RESPONSE_SELECTOR) && block.getAttribute('data-turn-status') !== 'settled') continue;
             const images = getReplyBlockImages(block);
             const textContent = getReplyBlockText(block);
 
-            if (images.length > 0) {
+            if (images.length > 0 || (block === responseBlocks[0] && isGeminiTextOnlyImageReply(block))) {
                 return block;
             }
 
@@ -735,14 +756,14 @@ async function getLatestReplyImages(task_id, { timeoutMs, previousReplies, moder
         }
         console.log("未找到回答");
         return { status: 'error', data: '未找到回答' };
-    } 
+    }
 
     const lastBlock = await findLatestUsableReplyBlock(timeoutMs, previousReplies, modernOnly);
     if (!lastBlock) {
         console.log("未找到有效回答");
         return { status: 'error', data: '未找到有效回答' };
     }
-    
+
     // 1. 获取图片
     const originalImages = getReplyBlockImages(lastBlock);
     const textContent = getReplyBlockText(lastBlock);
@@ -754,10 +775,10 @@ async function getLatestReplyImages(task_id, { timeoutMs, previousReplies, moder
             data: 'show-' + (textContent || '未找到生成的图片，请重试。')
         };
     }
-    
+
     // 确保图片加载完成（为了获取 naturalWidth/Height）
     await Promise.all(originalImages.map(img => ensureImageLoaded(img)));
-    
+
     // 2. 并发处理图片转换
     // 使用 map 返回 Promise，最后由 Promise.all 统一收集结果
     const processingPromises = originalImages.map(async (img) => {
@@ -766,11 +787,11 @@ async function getLatestReplyImages(task_id, { timeoutMs, previousReplies, moder
 
         // --- 过滤逻辑 (示例) ---
         // if (w < 200 || h < 200) return null; 
-        
+
         const bestUrl = getHighestResUrl(img);
-        
+
         console.log(`⚡ 正在从显存提取图片: ${w}x${h}  ${bestUrl}`);
-        
+
         try {
             // 假设 imageUrlToBase64 是你外部定义的函数
             const base64 = await imageUrlToBase64(bestUrl);
@@ -793,18 +814,18 @@ async function getLatestReplyImages(task_id, { timeoutMs, previousReplies, moder
     if (results.length === 0) {
         return { status: 'error', data: 'show-图片生成失败，请重试。' };
     }else{
-      // 3. 过滤掉失败的(null)或未定义的项，得到纯净的 base64 数组
-      const validBase64Images = results.filter((item) => item);
+        // 3. 过滤掉失败的(null)或未定义的项，得到纯净的 base64 数组
+        const validBase64Images = results.filter((item) => item);
 
-      if (validBase64Images.length === 0) {
-          return { status: 'error', data: 'show-图片已生成，但图片数据提取失败，请重试。' };
-      }
+        if (validBase64Images.length === 0) {
+            return { status: 'error', data: 'show-图片已生成，但图片数据提取失败，请重试。' };
+        }
 
-      return {
-          status: "success",
-          data: validBase64Images,
-          message: textContent ? 'show-' + textContent : null
-      };
+        return {
+            status: "success",
+            data: validBase64Images,
+            message: textContent ? 'show-' + textContent : null
+        };
     }
 }
 
@@ -944,7 +965,7 @@ function findVideoDownloadButton(replyKey) {
     const responseBlocks = document.querySelectorAll('message-content');
     for (let i = responseBlocks.length - 1; i >= 0; i--) {
         const button = responseBlocks[i].querySelector('button[aria-label="下载视频"]') ||
-                       responseBlocks[i].querySelector('button[aria-label="Download video"]');
+            responseBlocks[i].querySelector('button[aria-label="Download video"]');
         if (button) return button;
     }
     return null;
@@ -962,10 +983,10 @@ async function downloadVideo(task_id, replyKey) {
 
         try {
             const interceptPromise = new Promise((resolve, reject) => {
-                chrome.runtime.sendMessage({ 
+                chrome.runtime.sendMessage({
                     action: "prepare_intercept",
                     task_id: task_id,
-                    task_action: "generate_video" 
+                    task_action: "generate_video"
                 }, (response) => {
                     if (chrome.runtime.lastError) return reject(chrome.runtime.lastError);
                     if (response && response.success) {
@@ -976,7 +997,7 @@ async function downloadVideo(task_id, replyKey) {
                 });
             });
             await interceptPromise;
-            await new Promise(r => setTimeout(r, 1000)); 
+            await new Promise(r => setTimeout(r, 1000));
 
             const clickDownloadButton = () => {
                 const currentDownloadBtn = findVideoDownloadButton(replyKey);
@@ -1351,16 +1372,40 @@ async function waitForModeMenuItems(timeoutMs = 5000) {
     return [];
 }
 
-async function waitForGeminiPopupItems(trigger) {
+async function waitForGeminiPopupItems(trigger, fallbackMenuSelector) {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
         const menuId = trigger.getAttribute('aria-controls');
-        const menu = menuId && document.getElementById(menuId);
+        const menu = (menuId && document.getElementById(menuId)) ||
+            (fallbackMenuSelector && Array.from(document.querySelectorAll(fallbackMenuSelector)).find(isVisibleElement));
         const items = menu && Array.from(menu.querySelectorAll('[role^="menuitem"], [role="option"], button')).filter(isVisibleElement);
         if (items?.length) return items;
         await new Promise(r => setTimeout(r, 200));
     }
     return [];
+}
+
+async function selectGeminiImageAspectRatio(ratio) {
+    if (typeof ratio !== 'string' || !ratio.trim()) return;
+    const trigger = Array.from(document.querySelectorAll('input-companion-chip button[aria-haspopup="menu"]'))
+        .find(button => isVisibleElement(button) && !button.disabled && button.getAttribute('aria-disabled') !== 'true' &&
+            (button.querySelector('mat-icon[data-mat-icon-name="aspect_ratio"]') ||
+                /^\d+:\d+$/.test(getMenuItemText(button))));
+    if (!trigger) return;
+
+    try {
+        if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
+        const items = await waitForGeminiPopupItems(trigger,
+            '.cdk-overlay-pane [role="menu"][aria-label="宽高比"], .cdk-overlay-pane [role="menu"][aria-label="Aspect ratio" i]');
+        const item = items.find(option => option.getAttribute('role') === 'menuitemradio' &&
+            option.getAttribute('aria-disabled') !== 'true' &&
+            (option.getAttribute('aria-label') || getMenuItemText(option)).trim() === ratio.trim());
+        if (item && item.getAttribute('aria-checked') !== 'true') item.click();
+    } catch (error) {
+        console.warn('⚠️ 图片宽高比选择失败，继续发送任务', error);
+    } finally {
+        if (trigger.getAttribute('aria-expanded') === 'true') trigger.click();
+    }
 }
 
 async function selectGeminiVideoRatioFromPopup(trigger, targetRatio) {
@@ -1598,12 +1643,12 @@ async function selectGeminiModel(action, modelName, options = {}) {
 
 async function createNewChat(action, modelName, targetRatio = "9:16") {
     console.log(`📝 开启新对话 (动作: ${action}, 模型: ${modelName || '默认 Pro'})`);
-    
+
     await new Promise(r => setTimeout(r, 500)); // UI 缓冲
 
-    const sendBtn = document.querySelector('button[aria-label*="New chat"]') || 
-                    document.querySelector('button[aria-label*="发起新对话"]') ||   document.querySelector('a[aria-label*="发起新对话"]');
-    
+    const sendBtn = document.querySelector('button[aria-label*="New chat"]') ||
+        document.querySelector('button[aria-label*="发起新对话"]') ||   document.querySelector('a[aria-label*="发起新对话"]');
+
     if (sendBtn) {
         sendBtn.click();
         console.log("🚀 开启新对话已点击");
@@ -1641,7 +1686,7 @@ async function prepareGeminiImagePreload() {
 // 5. 流程编排 (测试入口)
 // ==========================================
 
-async function typeAndSend(text = "根据图片，生成一张有年代感的图片", task_id = 0, image=[], is_continue = false, action = "generate_image", model = "Pro", usePreloadedTab = false, targetRatio = "9:16", { localTest = false, resumeVideo } = {}) {
+async function typeAndSend(text = "根据图片，生成一张有年代感的图片", task_id = 0, image=[], is_continue = false, action = "generate_image", model = "Pro", usePreloadedTab = false, targetRatio = "9:16", { localTest = false, resumeVideo, ratios } = {}) {
     const log = document.getElementById('status-log');
     if(log) log.innerText = `🚀 任务启动: ${task_id} (${action})`;
     let urlId = null;
@@ -1699,12 +1744,13 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             await new Promise(r => setTimeout(r, 5000));
             const usesModernComposer = Boolean(document.querySelector('[data-chat-composer-dock] [data-test-id="prompt-input"]'));
             modernImageFlow = action === "generate_image" && usesModernComposer;
+            if (action === "generate_image" && ratios) await selectGeminiImageAspectRatio(ratios);
             if (action === "generate_video" && usesModernComposer) {
                 previousVideoReplyKeys = new Set(getModernReplyBlocks().map(getModernVideoReplyKey));
                 checkBlankReply = watchForBlankVideoReply(task_id, getLatestGeminiVideoTurn()?.id, localTest);
             }
             waitForNewImage = action === "generate_image" && (localTest || modernImageFlow);
-            previousReplies = waitForNewImage ? new Set(getImageReplyBlocks(modernImageFlow)) : undefined;
+            previousReplies = action === "generate_image" ? new Set(getImageReplyBlocks(modernImageFlow)) : undefined;
             await sendPrompt(text);
             checkBlankReply?.();
 
@@ -1718,7 +1764,7 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
         }
 
         let is_finnal = false;
-        
+
         let return_data = null;
         let return_message = null;
         let videoReplyKey;
@@ -1728,7 +1774,7 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             const videoResult = await waitForVideoReady(resumeVideo?.remainingMs ?? 900000, previousVideoReplyKeys, {
                 turnId: resumeVideo?.turnId, checkBlankReply
             });
-            
+
             if (videoResult.status === 'error') {
                 throw new Error(videoResult.data || "生成视频失败"); // 直接抛出错误文字
             } else if (videoResult.status === 'timeout') {
@@ -1740,14 +1786,14 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             }
         } else if (!waitForNewImage) {
             // 旧版图片和文本使用常规监听
-            is_finnal = await waitForReplyComplete();
+            is_finnal = await waitForReplyComplete(undefined, previousReplies);
         }
 
         const currentUrl = window.location.href;
         const appMatch = currentUrl.match(/\/app\/([a-zA-Z0-9]+)/);
         if (appMatch && appMatch[1]) {
-           urlId = appMatch[1];
-           console.log(`🔗 提取到对话 URL ID: ${urlId}`);
+            urlId = appMatch[1];
+            console.log(`🔗 提取到对话 URL ID: ${urlId}`);
         }
         if (!is_finnal && !waitForNewImage) throw new Error("任务超时 (生成等待失败)");
 
@@ -1756,7 +1802,7 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
         // ==========================================
         console.log("4/5 处理结果...");
         if (log) log.innerText = waitForNewImage ? "正在等待 Gemini 生成图片…" : "4/5 处理结果...";
-        
+
         if (action === "generate_image") {
             const imageResult = await getLatestReplyImages(task_id,
                 waitForNewImage ? { timeoutMs: 240000, previousReplies, modernOnly: modernImageFlow } : undefined);
@@ -1772,8 +1818,8 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
             const responseBlocks = document.querySelectorAll('message-content');
             if (responseBlocks.length > 0) {
-                 const lastBlock = responseBlocks[responseBlocks.length - 1];
-                 return_data = lastBlock.innerHTML;
+                const lastBlock = responseBlocks[responseBlocks.length - 1];
+                return_data = lastBlock.innerHTML;
             } else {
                 throw new Error("获取回复数据为空或出错");
             }
@@ -1790,25 +1836,25 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
         // ==========================================
         await new Promise((resolve, reject) => {
             chrome.runtime.sendMessage(
-              {
-                action: "task_completed",
-                data: return_data,
-                task_id: task_id,
-                message: return_message,
-                task_action: action, // 告诉 background 当前是什么任务
-                url_id: urlId, // 携带提取到的 URL ID
-                error: null, // 明确表示没有错误
-              },
-              (response) => {
-                if (chrome.runtime.lastError) {
-                  console.warn("通信错误:", chrome.runtime.lastError.message);
-                  // 通信错误通常不影响 Python 接收（只要 bg 没死），resolve 即可
-                  resolve();
-                } else {
-                  console.log("✅ Background 已确认收到数据");
-                  resolve();
+                {
+                    action: "task_completed",
+                    data: return_data,
+                    task_id: task_id,
+                    message: return_message,
+                    task_action: action, // 告诉 background 当前是什么任务
+                    url_id: urlId, // 携带提取到的 URL ID
+                    error: null, // 明确表示没有错误
+                },
+                (response) => {
+                    if (chrome.runtime.lastError) {
+                        console.warn("通信错误:", chrome.runtime.lastError.message);
+                        // 通信错误通常不影响 Python 接收（只要 bg 没死），resolve 即可
+                        resolve();
+                    } else {
+                        console.log("✅ Background 已确认收到数据");
+                        resolve();
+                    }
                 }
-              }
             );
         });
         taskCompletionSent = true;
@@ -1843,12 +1889,12 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
         // 4. 发送错误消息给 Background (新增)
         // ==========================================
         // 即使失败，也要告诉 Python 解锁 task_id
-        chrome.runtime.sendMessage({ 
-            action: "task_completed", 
+        chrome.runtime.sendMessage({
+            action: "task_completed",
             data: null,
             message: null,
             task_id: task_id,
-            task_action: action, 
+            task_action: action,
             url_id: urlId, // 携带提取到的 URL ID
             error: err.message
         });
@@ -1922,13 +1968,34 @@ async function showGeminiVideoTestResult(result) {
     if (result.uploadResults.length) console.table(result.uploadResults);
 }
 
+function setGeminiTestButtonsDisabled(disabled) {
+    document.getElementById('btn-test-image').disabled = disabled;
+    document.getElementById('btn-test-video').disabled = disabled;
+}
+
 async function typeAndSendTest(event) {
-    const button = event.currentTarget;
+    const action = event.currentTarget.dataset.action;
     const log = document.getElementById('status-log');
     const output = document.getElementById('gemini-test-output');
-    button.disabled = true;
+    setGeminiTestButtonsDisabled(true);
     try {
         output.replaceChildren();
+        if (action === 'generate_image') {
+            const result = await typeAndSend(
+                '生成一张 3:4 的竖版图片，蓝色背景中央有一个金色圆形。请直接生成图片。',
+                0, [], false, 'generate_image', 'Neon', false, undefined, { localTest: true, ratios: '3:4' }
+            );
+            for (const source of result.images) {
+                const preview = document.createElement('img');
+                preview.src = source;
+                preview.alt = '测试生成的图片';
+                preview.style.cssText = 'display:block;max-width:100%;max-height:240px;margin-top:8px';
+                output.append(preview);
+            }
+            log.innerText = `✅ 已取得 ${result.images.length} 张测试图片。`;
+            return;
+        }
+
         log.innerText = '正在准备视频参考图…';
         const canvas = document.createElement('canvas');
         canvas.width = 256;
@@ -1950,9 +2017,9 @@ async function typeAndSendTest(event) {
         await showGeminiVideoTestResult(result);
     } catch (error) {
         log.innerText = '测试失败：' + error.message;
-        console.error('视频全流程测试失败', error);
+        console.error('Gemini 测试失败', error);
     } finally {
-        button.disabled = false;
+        setGeminiTestButtonsDisabled(false);
     }
 }
 
@@ -1969,16 +2036,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             return false;
         }
         if (!activeVideoReplyTasks.has(task_id)) {
-            if (localTest && !document.getElementById('btn-test')) createPanel();
+            if (localTest) {
+                createPanel();
+                setGeminiTestButtonsDisabled(true);
+            }
             const resumedTask = typeAndSend(undefined, task_id, undefined, false, "generate_video", undefined, false, undefined, {
                 localTest, resumeVideo: { turnId, remainingMs }
             });
             if (localTest) {
-                const button = document.getElementById('btn-test');
-                button.disabled = true;
                 void resumedTask.then(showGeminiVideoTestResult).catch(error => {
                     document.getElementById('status-log').innerText = '测试失败：' + error.message;
-                }).finally(() => { button.disabled = false; });
+                }).finally(() => { setGeminiTestButtonsDisabled(false); });
             }
         }
         sendResponse({ success: true });
@@ -1990,7 +2058,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         console.log("⌨️ [Content] 收到任务ID:", request.task_id);
         console.log("⌨️ [Content] 收到任务类型:", request.task_action, "模型:", request.task_model);
         (async () => {
-        await typeAndSend(request.text, request.task_id, request.image, request.is_continue, request.task_action, request.task_model, !!request.use_preloaded_tab, request.targetRatio || "9:16");
+            await typeAndSend(request.text, request.task_id, request.image, request.is_continue, request.task_action,
+                request.task_model, !!request.use_preloaded_tab, request.targetRatio || "9:16", { ratios: request.ratios });
             sendResponse({ success: true });
         })();
         return true;
@@ -2016,33 +2085,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 // 6. UI 控制面板
 // ==========================================
 function createPanel() {
+    if (document.getElementById('gemini-test-panel')) return;
     const div = document.createElement('div');
+    div.id = 'gemini-test-panel';
+    const buttonStyle = 'width:100%;padding:8px;background:#8ab4f8;border:none;border-radius:4px;cursor:pointer;color:#202124;font-weight:bold';
     div.innerHTML = `
         <div style="position:fixed; bottom:80px; right:20px; z-index:99999; background:#202124; padding:15px; border-radius:8px; border:1px solid #5f6368; color:white; font-family:sans-serif; width:220px; box-shadow:0 4px 12px rgba(0,0,0,0.5);">
-            <h3 style="margin:0 0 10psx 0; font-size:14px; color:#e8eaed;">Gemini 全自动机器人</h3>
-            <div id="status-log" style="margin-top:10px; font-size:12px; color:#9aa0a6;">就绪</div>
-        </div>
-    `;
-    document.body.appendChild(div);
-}
-
-
-function createPanel() {
-    const div = document.createElement('div');
-    div.innerHTML = `
-        <div style="position:fixed; bottom:80px; right:20px; z-index:99999; background:#202124; padding:15px; border-radius:8px; border:1px solid #5f6368; color:white; font-family:sans-serif; width:220px; box-shadow:0 4px 12px rgba(0,0,0,0.5);">
-            <h3 style="margin:0 0 10psx 0; font-size:14px; color:#e8eaed;">Gemini 全自动机器人</h3>
-            <button id="btn-test" style="width:100%; padding:8px; background:#8ab4f8; border:none; border-radius:4px; cursor:pointer; color:#202124; font-weight:bold;">⚡ 运行全流程测试</button>
+            <h3 style="margin:0 0 10px 0; font-size:14px; color:#e8eaed;">Gemini 全自动机器人</h3>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                <button type="button" id="btn-test-image" data-action="generate_image" style="${buttonStyle}">测试图片</button>
+                <button type="button" id="btn-test-video" data-action="generate_video" style="${buttonStyle}">测试视频</button>
+            </div>
             <div id="gemini-test-output" style="max-height:260px;overflow-y:auto"></div>
            
             <div id="status-log" style="margin-top:10px; font-size:12px; color:#9aa0a6;">就绪</div>
         </div>
     `;
     document.body.appendChild(div);
-    document.getElementById('btn-test').onclick = typeAndSendTest;
+    document.getElementById('btn-test-image').onclick = typeAndSendTest;
+    document.getElementById('btn-test-video').onclick = typeAndSendTest;
 }
 
 // 启动面板
-setTimeout(() => {
-    if (!document.getElementById('btn-test')) createPanel();
-}, 2000);
+setTimeout(createPanel, 2000);

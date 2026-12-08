@@ -314,6 +314,7 @@ class TaskRequest(BaseModel):
     image: Optional[object] = None
     video: Optional[object] = None
     targetRatio: Optional[str] = None
+    ratios: Optional[object] = None
     client_id: Optional[str] = None
     upload_cloud: Literal["aliyuncs", "idrivee2"] = "idrivee2"
     upload_cloud_proxy: UploadCloudProxyValue = None
@@ -869,6 +870,8 @@ async def send_task(request: TaskRequest):
         "source": request.source,
         "image": media
         }
+        if request.source == "gemini" and isinstance(request.ratios, str) and request.ratios.strip():
+            task_payload["ratios"] = request.ratios.strip()
     elif action == "generate_text":
         task_payload = {
         "action": "generate_text" ,
