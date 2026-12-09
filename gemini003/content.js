@@ -972,53 +972,62 @@ async function clickGeminiImageDownload(block) {
     return true;
 }
 
-async function downloadImage(task_id, modernOnly = false, previousReplies) {
-    console.log("开始下载图片...");
-    await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
-
-    const lastBlock = findLatestImageReplyBlock(modernOnly, previousReplies) ||
-        await findLatestUsableReplyBlock(undefined, previousReplies, modernOnly);
-    if (!lastBlock || getReplyBlockImages(lastBlock).length === 0) {
-        console.warn("⚠️ 未找到包含生成图片的回答");
-        return false;
-    }
-
-    const prepareIntercept = () => new Promise((resolve, reject) => {
-        chrome.runtime.sendMessage({ action: "prepare_intercept", task_id: task_id }, (response) => {
-            if (chrome.runtime.lastError) return reject(chrome.runtime.lastError);
-            if (response && response.success) return resolve(response.data);
-            reject(new Error(response ? response.error : "Unknown error"));
+function prepareGeminiDownload(taskId, action) {
+    return new Promise((resolve, reject) => {
+        chrome.runtime.sendMessage({
+            action: "prepare_intercept",
+            task_id: taskId,
+            task_action: action
+        }, (response) => {
+            if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+            if (response?.success) return resolve();
+            reject(new Error(response?.error || "无法启动下载监控"));
         });
     });
+}
 
-    try {
-        // Arm interception before the download click. Gemini can re-render the
-        // footer, so resolve the live button immediately before every click.
-        await prepareIntercept();
-        await new Promise(r => setTimeout(r, 1000));
+function retryGeminiDownload(taskId, action, clickDownload) {
+    return new Promise(resolve => {
+        let attempt = 0;
+        let interceptReady = false;
 
-        const clickDownloadButton = async () => {
-            const currentReplyBlock = findLatestImageReplyBlock(modernOnly, previousReplies) || lastBlock;
-            return clickGeminiImageDownload(currentReplyBlock);
-        };
-
-        const clearWellbeingNotice = createWellbeingNoticeDismissal();
-
-        const existingNoticeControls = new Set(getImageDownloadNoticeControls());
-        if (await clearWellbeingNotice()) {
-            if (!await clickDownloadButton()) {
-                console.warn("⚠️ 未找到图片下载按钮");
-                return false;
+        const tryDownload = async () => {
+            attempt += 1;
+            try {
+                if (!interceptReady) {
+                    await prepareGeminiDownload(taskId, action);
+                    interceptReady = true;
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                }
+                if (await clickDownload(attempt)) {
+                    console.log(`[下载] 第 ${attempt} 次已触发，等待浏览器下载`);
+                    resolve(true);
+                } else {
+                    console.warn(`[下载] 第 ${attempt} 次未能触发下载按钮`);
+                }
+            } catch (error) {
+                console.warn(`[下载] 第 ${attempt} 次触发失败:`, error);
             }
-            console.log("🚀 图片下载按钮已点击，等待拦截数据...");
-        }
-        let retryCount = 1;
-        let closingNotice;
-        const retryTimer = setInterval(async () => {
-            retryCount++;
-            if (retryCount >= 3) clearInterval(retryTimer);
-            if (!await clearWellbeingNotice()) return;
 
+            // Keep retrying after a click in case Chrome has not started the download.
+            if (attempt < 3) setTimeout(tryDownload, 10000);
+            else resolve(false);
+        };
+        void tryDownload();
+    });
+}
+
+async function downloadImage(task_id, modernOnly = false, previousReplies) {
+    console.log("开始下载图片...");
+    await new Promise(resolve => setTimeout(resolve, 1000));
+
+    const clearWellbeingNotice = createWellbeingNoticeDismissal();
+    const existingNoticeControls = new Set(getImageDownloadNoticeControls());
+    let closingNotice;
+
+    return retryGeminiDownload(task_id, "generate_image", async attempt => {
+        if (!await clearWellbeingNotice()) return false;
+        if (attempt > 1) {
             if (!isDownloadNoticeVisible(closingNotice)) {
                 closingNotice = getImageDownloadNoticeControls()
                     .find(control => !existingNoticeControls.has(control) && isUsableImageDownloadButton(control));
@@ -1027,20 +1036,12 @@ async function downloadImage(task_id, modernOnly = false, previousReplies) {
                     console.log("已点击「知道了」，准备重试图片下载");
                 }
             }
+            if (closingNotice && !await waitForDownloadNoticeToClose(closingNotice)) return false;
+        }
 
-            if (closingNotice && !await waitForDownloadNoticeToClose(closingNotice)) return;
-
-            if (await clickDownloadButton()) {
-                console.log(`🔄 第 ${retryCount} 次点击图片下载按钮...`);
-            } else {
-                console.warn(`⚠️ 第 ${retryCount} 次未找到图片下载按钮`);
-            }
-        }, 10000);
-        return true;
-    } catch (error) {
-        console.error("❌ 拦截图片下载失败:", error);
-        return false;
-    }
+        const reply = findLatestImageReplyBlock(modernOnly, previousReplies);
+        return clickGeminiImageDownload(reply);
+    });
 }
 
 
@@ -1068,59 +1069,18 @@ async function clickVideoReplyMenuDownload(block) {
 
 async function downloadVideo(task_id, replyKey) {
     console.log("开始触发视频下载...");
-    await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
+    await new Promise(resolve => setTimeout(resolve, 1000));
 
     const clearWellbeingNotice = createWellbeingNoticeDismissal();
-    const noticeCleared = await clearWellbeingNotice();
+    return retryGeminiDownload(task_id, "generate_video", async () => {
+        if (!await clearWellbeingNotice()) return false;
 
-    const reply = findVideoReplyBlock(replyKey);
-    if (!noticeCleared || findVideoDownloadButton(reply) || findReplyMenuTrigger(reply)) {
-        console.log("🖱️ 找到'下载视频'按钮，准备触发拦截...");
-
-        try {
-            const interceptPromise = new Promise((resolve, reject) => {
-                chrome.runtime.sendMessage({
-                    action: "prepare_intercept",
-                    task_id: task_id,
-                    task_action: "generate_video"
-                }, (response) => {
-                    if (chrome.runtime.lastError) return reject(chrome.runtime.lastError);
-                    if (response && response.success) {
-                        resolve(response.data);
-                    } else {
-                        reject(new Error(response ? response.error : "Unknown error"));
-                    }
-                });
-            });
-            await interceptPromise;
-            await new Promise(r => setTimeout(r, 1000));
-
-            const clickDownloadButton = async () => {
-                const currentReply = findVideoReplyBlock(replyKey);
-                const currentDownloadBtn = findVideoDownloadButton(currentReply);
-                if (!currentDownloadBtn) return clickVideoReplyMenuDownload(currentReply);
-                currentDownloadBtn.click();
-                console.log("🚀 '下载视频'已点击，由 Background 处理文件...");
-                return true;
-            };
-
-            // 触发点击；如果页面下载事件没有立即生效，每 10 秒补点一次，最多 3 次。
-            if (await clearWellbeingNotice() && !await clickDownloadButton()) return false;
-            let retryCount = 1;
-            const retryTimer = setInterval(async () => {
-                retryCount++;
-                if (retryCount >= 3) clearInterval(retryTimer);
-                if (await clearWellbeingNotice()) await clickDownloadButton();
-            }, 10000);
-            return true;
-        } catch (error) {
-            console.error("❌ 拦截下载失败:", error);
-            return false;
-        }
-    } else {
-        console.warn("⚠️ 页面未找到'下载视频'按钮");
-        return false;
-    }
+        const reply = findVideoReplyBlock(replyKey);
+        const button = findVideoDownloadButton(reply);
+        if (!button) return clickVideoReplyMenuDownload(reply);
+        button.click();
+        return true;
+    });
 }
 
 // ==========================================
