@@ -86,8 +86,8 @@ function inspectVideoState(startTime) {
         downloadBtn.getAttribute('aria-disabled') !== 'true' &&
         !downloadBtn.closest('[aria-disabled="true"]');
 
-    if (isDownloadReady) {
-        return { status: 'success', data: rawText };
+    if (isDownloadReady || (getVideoSource(videoEl) && findReplyMenuTrigger(lastBlock))) {
+        return { status: 'success', data: rawText, replyKey: lastBlock };
     }
 
     if (downloadBtn || videoEl) {
@@ -134,10 +134,13 @@ function getModernVideoReplyKey(block) {
     return block.querySelector('[data-model-response-turn-id]')?.getAttribute('data-model-response-turn-id') || block;
 }
 
+function getVideoSource(video) {
+    return video?.currentSrc || video?.getAttribute('src') || video?.querySelector('source[src]')?.getAttribute('src');
+}
+
 function findModernVideoDownloadButton(block) {
     if (block?.getAttribute('data-turn-status') !== 'settled') return null;
-    const video = block.querySelector('video');
-    if (!video || !(video.currentSrc || video.getAttribute('src') || video.querySelector('source[src]'))) return null;
+    if (!getVideoSource(block.querySelector('video'))) return null;
 
     const button = block.querySelector('button[data-test-id="download-button"][aria-label="下载视频"], ' +
             'button[data-test-id="download-button"][aria-label="Download video" i]') ||
@@ -153,7 +156,7 @@ function inspectModernVideoState(startTime, previousReplyKeys, turnId) {
     if (block?.getAttribute('data-turn-status') !== 'settled') return { status: 'pending' };
 
     const text = getReplyBlockText(block);
-    if (findModernVideoDownloadButton(block)) {
+    if (findModernVideoDownloadButton(block) || (getVideoSource(block.querySelector('video')) && findReplyMenuTrigger(block))) {
         return { status: 'success', data: text, replyKey: getModernVideoReplyKey(block) };
     }
     if (block.querySelector('video') || Date.now() - startTime <= 3000) return { status: 'pending' };
@@ -305,7 +308,10 @@ function waitForReplyComplete(timeoutMs = 240000, previousImageReplies) {
                         imageDownloadBtn.getAttribute('aria-disabled') !== 'true' &&
                         !imageDownloadBtn.closest('[aria-disabled="true"]');
 
-                    if (isImageDownloadReady) {
+                    const hasNewImageMenu = previousImageReplies && lastBlock &&
+                        !previousImageReplies.has(lastBlock) && (findImageOverflowTrigger(lastBlock) ||
+                            (getReplyBlockImages(lastBlock).length > 0 && findReplyMenuTrigger(lastBlock)));
+                    if (isImageDownloadReady || hasNewImageMenu) {
                         isComplete = true
                     }
                 }
@@ -624,6 +630,43 @@ function findImageDownloadButton(block) {
     return null;
 }
 
+const IMAGE_OVERFLOW_MENU_SELECTOR = '.cdk-overlay-pane [role="menu"].generated-image-overflow-menu';
+
+function findImageOverflowTrigger(block) {
+    const triggers = block?.querySelectorAll('generated-image-overflow-menu button[aria-haspopup="menu"]');
+    return Array.from(triggers || []).reverse().find(isUsableImageDownloadButton);
+}
+
+async function findImageOverflowDownloadButton(block) {
+    const trigger = findImageOverflowTrigger(block);
+    if (!trigger) return null;
+
+    const wasOpen = trigger.getAttribute('aria-expanded') === 'true';
+    const visibleMenus = () => Array.from(document.querySelectorAll(IMAGE_OVERFLOW_MENU_SELECTOR))
+        .filter(isVisibleElement);
+    const previousMenus = new Set(visibleMenus());
+    if (!wasOpen) trigger.click();
+
+    const deadline = Date.now() + 5000;
+    while (trigger.isConnected && Date.now() < deadline) {
+        const menuId = trigger.getAttribute('aria-controls');
+        const menus = visibleMenus();
+        const menu = menuId
+            ? menus.find(candidate => candidate.id === menuId)
+            : menus.find(candidate => wasOpen ? menus.length === 1 : !previousMenus.has(candidate));
+        if (menu) {
+            const download = Array.from(menu.querySelectorAll('button[role="menuitem"]')).find(item =>
+                isUsableImageDownloadButton(item) &&
+                (item.querySelector('[fonticonname="download"], [data-mat-icon-name="download"]') ||
+                    /^(?:下载(?:图片)?|download(?: image)?)$/i.test(getMenuItemText(item)))
+            );
+            if (download) return download;
+        }
+        await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    return null;
+}
+
 function getReplyBlockImages(block) {
     if (!block) return [];
     if (block.matches(GEMINI_MODERN_RESPONSE_SELECTOR)) {
@@ -877,6 +920,58 @@ function createWellbeingNoticeDismissal() {
     };
 }
 
+function findReplyMenuTrigger(block) {
+    if (!block?.isConnected) return null;
+
+    const scopes = new Set([
+        ...getReplyResponseScopes(block),
+        block.closest('response-container'),
+        block.closest('.conversation-container'),
+        block.closest('[data-testid="latest-turn-exchange"]')
+    ]);
+    for (const scope of scopes) {
+        const triggers = scope?.querySelectorAll('[data-test-id="more-menu-button"][aria-controls]') || [];
+        for (const trigger of triggers) {
+            const button = getImageDownloadButtonElement(trigger);
+            if (isUsableImageDownloadButton(button)) return { trigger, button };
+        }
+    }
+    return null;
+}
+
+async function clickReplyMenuDownload(block, downloadLabel) {
+    const menuTrigger = findReplyMenuTrigger(block);
+    if (!menuTrigger) return false;
+
+    const { trigger, button } = menuTrigger;
+    if (trigger.getAttribute('aria-expanded') !== 'true') button.click();
+
+    // The footer menu is rendered in an overlay. Its trigger points to the menu for this reply.
+    const items = await waitForGeminiPopupItems(trigger);
+    if (!block.isConnected || !trigger.isConnected) return false;
+
+    const item = items.find(candidate => {
+        if (!isUsableImageDownloadButton(candidate)) return false;
+        const label = candidate.querySelector('.gem-menu-item-label') || candidate;
+        return downloadLabel.test(candidate.getAttribute('aria-label')) || downloadLabel.test(getMenuItemText(label));
+    });
+    return clickMenuItem(item);
+}
+
+function clickImageReplyMenuDownload(block) {
+    return clickReplyMenuDownload(block, /^(?:下载图片|download image)$/i);
+}
+
+async function clickGeminiImageDownload(block) {
+    if (!block?.isConnected) return false;
+
+    const button = findImageDownloadButton(block) || await findImageOverflowDownloadButton(block);
+    if (!button?.isConnected) return clickImageReplyMenuDownload(block);
+
+    button.click();
+    return true;
+}
+
 async function downloadImage(task_id, modernOnly = false, previousReplies) {
     console.log("开始下载图片...");
     await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
@@ -902,19 +997,16 @@ async function downloadImage(task_id, modernOnly = false, previousReplies) {
         await prepareIntercept();
         await new Promise(r => setTimeout(r, 1000));
 
-        const clickDownloadButton = () => {
+        const clickDownloadButton = async () => {
             const currentReplyBlock = findLatestImageReplyBlock(modernOnly, previousReplies) || lastBlock;
-            const currentButton = findImageDownloadButton(currentReplyBlock);
-            if (!currentButton) return false;
-            currentButton.click();
-            return true;
+            return clickGeminiImageDownload(currentReplyBlock);
         };
 
         const clearWellbeingNotice = createWellbeingNoticeDismissal();
 
         const existingNoticeControls = new Set(getImageDownloadNoticeControls());
         if (await clearWellbeingNotice()) {
-            if (!clickDownloadButton()) {
+            if (!await clickDownloadButton()) {
                 console.warn("⚠️ 未找到图片下载按钮");
                 return false;
             }
@@ -938,7 +1030,7 @@ async function downloadImage(task_id, modernOnly = false, previousReplies) {
 
             if (closingNotice && !await waitForDownloadNoticeToClose(closingNotice)) return;
 
-            if (clickDownloadButton()) {
+            if (await clickDownloadButton()) {
                 console.log(`🔄 第 ${retryCount} 次点击图片下载按钮...`);
             } else {
                 console.warn(`⚠️ 第 ${retryCount} 次未找到图片下载按钮`);
@@ -955,20 +1047,23 @@ async function downloadImage(task_id, modernOnly = false, previousReplies) {
 /**
  * 视频专用下载逻辑
  */
-function findVideoDownloadButton(replyKey) {
-    if (replyKey) {
-        const block = getModernReplyBlocks().find(reply => getModernVideoReplyKey(reply) === replyKey);
-        return findModernVideoDownloadButton(block);
+function findVideoReplyBlock(replyKey) {
+    if (typeof replyKey === 'string') {
+        return getModernReplyBlocks().find(reply => getModernVideoReplyKey(reply) === replyKey);
     }
+    return replyKey?.isConnected ? replyKey : null;
+}
 
-    // 旧版可能在视频后追加纯文本回复，倒序查找下载按钮。
-    const responseBlocks = document.querySelectorAll('message-content');
-    for (let i = responseBlocks.length - 1; i >= 0; i--) {
-        const button = responseBlocks[i].querySelector('button[aria-label="下载视频"]') ||
-            responseBlocks[i].querySelector('button[aria-label="Download video"]');
-        if (button) return button;
-    }
-    return null;
+function findVideoDownloadButton(block) {
+    if (!block) return null;
+    if (block.matches(GEMINI_MODERN_RESPONSE_SELECTOR)) return findModernVideoDownloadButton(block);
+
+    const button = block.querySelector('button[aria-label="下载视频"], button[aria-label="Download video" i]');
+    return isUsableImageDownloadButton(button) ? button : null;
+}
+
+async function clickVideoReplyMenuDownload(block) {
+    return clickReplyMenuDownload(block, /^(?:下载视频|download video)$/i);
 }
 
 async function downloadVideo(task_id, replyKey) {
@@ -978,7 +1073,8 @@ async function downloadVideo(task_id, replyKey) {
     const clearWellbeingNotice = createWellbeingNoticeDismissal();
     const noticeCleared = await clearWellbeingNotice();
 
-    if (!noticeCleared || findVideoDownloadButton(replyKey)) {
+    const reply = findVideoReplyBlock(replyKey);
+    if (!noticeCleared || findVideoDownloadButton(reply) || findReplyMenuTrigger(reply)) {
         console.log("🖱️ 找到'下载视频'按钮，准备触发拦截...");
 
         try {
@@ -999,24 +1095,22 @@ async function downloadVideo(task_id, replyKey) {
             await interceptPromise;
             await new Promise(r => setTimeout(r, 1000));
 
-            const clickDownloadButton = () => {
-                const currentDownloadBtn = findVideoDownloadButton(replyKey);
-
-                if (currentDownloadBtn) {
-                    currentDownloadBtn.click();
-                    console.log("🚀 '下载视频'已点击，由 Background 处理文件...");
-                    return true;
-                }
-                return false;
+            const clickDownloadButton = async () => {
+                const currentReply = findVideoReplyBlock(replyKey);
+                const currentDownloadBtn = findVideoDownloadButton(currentReply);
+                if (!currentDownloadBtn) return clickVideoReplyMenuDownload(currentReply);
+                currentDownloadBtn.click();
+                console.log("🚀 '下载视频'已点击，由 Background 处理文件...");
+                return true;
             };
 
             // 触发点击；如果页面下载事件没有立即生效，每 10 秒补点一次，最多 3 次。
-            if (await clearWellbeingNotice() && !clickDownloadButton()) return false;
+            if (await clearWellbeingNotice() && !await clickDownloadButton()) return false;
             let retryCount = 1;
             const retryTimer = setInterval(async () => {
                 retryCount++;
                 if (retryCount >= 3) clearInterval(retryTimer);
-                if (await clearWellbeingNotice()) clickDownloadButton();
+                if (await clearWellbeingNotice()) await clickDownloadButton();
             }, 10000);
             return true;
         } catch (error) {
@@ -1935,13 +2029,10 @@ async function uploadGeminiAttachments(attachments, log, options = {}) {
 async function showGeminiVideoTestResult(result) {
     const log = document.getElementById('status-log');
     const output = document.getElementById('gemini-test-output');
-    const clearWellbeingNotice = createWellbeingNoticeDismissal();
-    if (!await clearWellbeingNotice()) throw new Error('休息提示仍未关闭');
-    const downloadButton = findVideoDownloadButton(result.videoReplyKey);
-    const reply = downloadButton?.closest(GEMINI_MODERN_RESPONSE_SELECTOR) || downloadButton?.closest('message-content');
-    const video = reply?.querySelector('video');
-    const source = video?.currentSrc || video?.getAttribute('src') || video?.querySelector('source[src]')?.src;
-    if (!downloadButton) throw new Error('找不到本轮视频下载按钮');
+
+    const reply = findVideoReplyBlock(result.videoReplyKey);
+    if (!reply) throw new Error('找不到本轮视频回复');
+    const source = getVideoSource(reply.querySelector('video'));
 
     output.replaceChildren();
     if (source) {
@@ -1952,20 +2043,64 @@ async function showGeminiVideoTestResult(result) {
         preview.style.cssText = 'display:block;max-width:100%;max-height:140px;margin-top:8px';
         output.append(preview);
     }
-    const download = document.createElement('button');
-    download.textContent = '下载测试视频';
-    download.onclick = async () => {
-        if (!await clearWellbeingNotice()) {
-            log.innerText = '休息提示仍未关闭';
-            return;
-        }
-        const current = findVideoDownloadButton(result.videoReplyKey);
-        if (current) current.click();
-        else log.innerText = '找不到本轮视频下载按钮';
-    };
-    output.append(download);
     log.innerText = result.uploadResults.length ? '✅ 测试图片已上传，已取得视频。' : '✅ 已从原对话取得视频。';
     if (result.uploadResults.length) console.table(result.uploadResults);
+}
+
+function findLatestDownloadTestReply(hasMedia) {
+    const replies = document.querySelectorAll(`${GEMINI_MODERN_RESPONSE_SELECTOR}, message-content`);
+    return Array.from(replies).reverse().find(reply => {
+        const modern = reply.closest(GEMINI_MODERN_RESPONSE_SELECTOR);
+        if (modern && (modern !== reply || modern.getAttribute('data-turn-status') !== 'settled')) return false;
+        return hasMedia(reply);
+    });
+}
+
+function appendGeminiDownloadTestButtons(output, log, buttonStyle) {
+    const clearWellbeingNotice = createWellbeingNoticeDismissal();
+    const hasImage = reply => getReplyBlockImages(reply).length > 0;
+    const hasVideo = reply => Boolean(getVideoSource(reply.querySelector('video')));
+    const tests = [
+        ['测试图片右上角下载', hasImage, async reply => {
+            const button = await findImageOverflowDownloadButton(reply);
+            if (!button?.isConnected) return false;
+            button.click();
+            return true;
+        }],
+        ['测试视频直接下载', hasVideo, reply => {
+            const button = findVideoDownloadButton(reply);
+            if (!button) return false;
+            button.click();
+            return true;
+        }],
+        ['测试图片底部下载', hasImage, clickImageReplyMenuDownload],
+        ['测试视频底部下载', hasVideo, clickVideoReplyMenuDownload]
+    ];
+    const downloadButtons = tests.map(([label, hasMedia, clickDownload]) => {
+        const download = document.createElement('button');
+        download.type = 'button';
+        download.textContent = label;
+        download.style.cssText = buttonStyle;
+        download.onclick = async () => {
+            downloadButtons.forEach(button => { button.disabled = true; });
+            log.innerText = label + '…';
+            try {
+                if (!await clearWellbeingNotice()) throw new Error('休息提示仍未关闭');
+                const reply = findLatestDownloadTestReply(hasMedia);
+                if (!reply) throw new Error('当前对话里没有已生成的对应媒体');
+                if (!await clickDownload(reply)) {
+                    throw new Error('找不到该回复的下载按钮');
+                }
+                log.innerText = '✅ ' + label + '已触发，请查看浏览器下载记录。';
+            } catch (error) {
+                log.innerText = label + '失败：' + error.message;
+            } finally {
+                downloadButtons.forEach(button => { button.disabled = false; });
+            }
+        };
+        return download;
+    });
+    output.append(...downloadButtons);
 }
 
 function setGeminiTestButtonsDisabled(disabled) {
@@ -2096,6 +2231,7 @@ function createPanel() {
                 <button type="button" id="btn-test-image" data-action="generate_image" style="${buttonStyle}">测试图片</button>
                 <button type="button" id="btn-test-video" data-action="generate_video" style="${buttonStyle}">测试视频</button>
             </div>
+            <div id="gemini-download-tests" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px"></div>
             <div id="gemini-test-output" style="max-height:260px;overflow-y:auto"></div>
            
             <div id="status-log" style="margin-top:10px; font-size:12px; color:#9aa0a6;">就绪</div>
@@ -2104,6 +2240,8 @@ function createPanel() {
     document.body.appendChild(div);
     document.getElementById('btn-test-image').onclick = typeAndSendTest;
     document.getElementById('btn-test-video').onclick = typeAndSendTest;
+    appendGeminiDownloadTestButtons(document.getElementById('gemini-download-tests'),
+        document.getElementById('status-log'), buttonStyle);
 }
 
 // 启动面板
