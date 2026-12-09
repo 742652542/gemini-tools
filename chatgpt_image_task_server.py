@@ -364,24 +364,14 @@ def _run_generate_image(task_id: str, payload: Dict[str, Any]) -> Dict[str, Any]
     last_error: Dict[str, Any] = {"success": False, "error": "fallback 未知错误"}
     retryable_status_codes = {408, 429, 500, 502, 503, 504}
 
-    def _log_upstream_response(resp: httpx.Response, body: Dict[str, Any], phase: str, mode: Optional[str] = None) -> None:
-        request_id = resp.headers.get("x-request-id") or resp.headers.get("request-id") or ""
-        mode_text = f" mode={mode}" if mode else ""
-        err_obj = (body or {}).get("error") or {}
-        err_type = err_obj.get("type") or ""
-        err_msg = err_obj.get("message") or ""
-        if isinstance(err_msg, str) and len(err_msg) > 120:
-            err_msg = err_msg[:120] + "..."
-        _debug_log(
-            f"[upstream] phase={phase}{mode_text} task_id={task_id} attempt={attempt} "
-            f"status_code={resp.status_code} request_id={request_id} error_type={err_type} error_msg={err_msg}"
-        )
-
     while attempt <= UPSTREAM_RETRY_TIMES:
         attempt += 1
         try:
+            response_metadata = {}
             with httpx.Client(timeout=UPSTREAM_TIMEOUT) as client:
                 if image_refs:
+                    phase = "images.edits mode=image_url"
+                    response_metadata = {"image_upload_mode": "image_url", "image_count": len(image_refs)}
                     edit_headers = dict(headers)
                     edit_headers["Content-Type"] = "application/json"
                     edit_payload = {
@@ -394,76 +384,50 @@ def _run_generate_image(task_id: str, payload: Dict[str, Any]) -> Dict[str, Any]
                         "images": [{"image_url": image_ref} for image_ref in image_refs],
                     }
                     resp = client.post(f"{UPSTREAM_BASE_URL}/images/edits", json=edit_payload, headers=edit_headers)
-                    try:
-                        body = resp.json()
-                    except Exception:
-                        body = {"raw_text": resp.text}
-                    _log_upstream_response(resp, body, "images.edits", "image_url")
-
-                    if resp.status_code // 100 != 2:
-                        err_type = (((body or {}).get("error") or {}).get("type") or "").strip()
-                        custom_error = "fallback 接口返回异常"
-                        if resp.status_code == 502 and err_type == "upstream_error":
-                            custom_error = "show-提示词限制或者触发品牌保护。"
-                        last_error = {
-                            "success": False,
-                            "error": custom_error,
-                            "attempt": attempt,
-                            "image_upload_mode": "image_url",
-                            "image_count": len(image_refs),
-                            "status_code": resp.status_code,
-                            "raw": body,
-                        }
-                        should_retry = resp.status_code in retryable_status_codes and err_type != "upstream_error"
-                        if should_retry and attempt <= UPSTREAM_RETRY_TIMES:
-                            time.sleep(UPSTREAM_RETRY_INTERVAL)
-                            continue
-                        return last_error
-
-                    b64 = (((body or {}).get("data") or [{}])[0] or {}).get("b64_json", "")
-                    if isinstance(b64, str) and b64:
-                        return {
-                            "success": True,
-                            "b64_json": b64,
-                            "raw": body,
-                            "image_upload_mode": "image_url",
-                            "image_count": len(image_refs),
-                        }
-
-                    last_error = {
-                        "success": False,
-                        "error": "fallback 接口未返回图片数据",
-                        "attempt": attempt,
-                        "image_upload_mode": "image_url",
-                        "image_count": len(image_refs),
-                        "raw": body,
-                    }
-                    if attempt <= UPSTREAM_RETRY_TIMES:
-                        time.sleep(UPSTREAM_RETRY_INTERVAL)
-                        continue
-                    return last_error
-
-                generation_headers = dict(headers)
-                generation_headers["Content-Type"] = "application/json"
-                resp = client.post(f"{UPSTREAM_BASE_URL}/images/generations", json=req_payload, headers=generation_headers)
+                else:
+                    phase = "images.generations"
+                    generation_headers = dict(headers)
+                    generation_headers["Content-Type"] = "application/json"
+                    resp = client.post(f"{UPSTREAM_BASE_URL}/images/generations", json=req_payload, headers=generation_headers)
 
             try:
                 body = resp.json()
-            except Exception:
+            except ValueError:
                 body = {"raw_text": resp.text}
-            _log_upstream_response(resp, body, "images.generations")
+            body_fields = body if isinstance(body, dict) else {}
+            error = body_fields.get("error")
+            error_fields = error if isinstance(error, dict) else {}
+            err_type = str(error_fields.get("type") or "").strip()
+            err_msg = next((value.strip() for value in (
+                error_fields.get("message"), body_fields.get("message"), error,
+                body_fields.get("raw_text"), body,
+            ) if isinstance(value, str) and value.strip()), "")
+            request_id = (
+                resp.headers.get("x-request-id")
+                or resp.headers.get("request-id")
+                or resp.headers.get("x-client-request-id")
+                or body_fields.get("request_id")
+                or error_fields.get("request_id")
+                or ""
+            )
+            log_message = err_msg[:120] + "..." if len(err_msg) > 120 else err_msg
+            _debug_log(
+                f"[upstream] phase={phase} task_id={task_id} attempt={attempt} "
+                f"status_code={resp.status_code} request_id={request_id} error_type={err_type} error_msg={log_message}"
+            )
 
             if resp.status_code // 100 != 2:
-                err_type = (((body or {}).get("error") or {}).get("type") or "").strip()
-                custom_error = "fallback 接口返回异常"
-                if resp.status_code == 502 and err_type == "upstream_error":
-                    custom_error = "show-提示词限制或者触发品牌保护。"
+                custom_error = (
+                    f"{err_msg or 'fallback 接口返回异常'}"
+                    f" | 请求ID：{request_id or '—'} | 状态码：{resp.status_code}"
+                )
                 last_error = {
                     "success": False,
                     "error": custom_error,
                     "attempt": attempt,
                     "status_code": resp.status_code,
                     "raw": body,
+                    **response_metadata,
                 }
                 should_retry = resp.status_code in retryable_status_codes and err_type != "upstream_error"
                 if should_retry and attempt <= UPSTREAM_RETRY_TIMES:
@@ -471,20 +435,21 @@ def _run_generate_image(task_id: str, payload: Dict[str, Any]) -> Dict[str, Any]
                     continue
                 return last_error
 
-            b64 = (((body or {}).get("data") or [{}])[0] or {}).get("b64_json", "")
+            b64 = ((body_fields.get("data") or [{}])[0] or {}).get("b64_json", "")
             if not isinstance(b64, str) or not b64:
                 last_error = {
                     "success": False,
                     "error": "fallback 接口未返回图片数据",
                     "attempt": attempt,
                     "raw": body,
+                    **response_metadata,
                 }
                 if attempt <= UPSTREAM_RETRY_TIMES:
                     time.sleep(UPSTREAM_RETRY_INTERVAL)
                     continue
                 return last_error
 
-            return {"success": True, "b64_json": b64, "raw": body}
+            return {"success": True, "b64_json": b64, "raw": body, **response_metadata}
         except Exception as exc:
             last_error = {
                 "success": False,
@@ -758,8 +723,8 @@ async def send_task(request: TaskRequest) -> Dict[str, Any]:
         "ratios": request.ratios,
         "size": request.size,
         "output_format": request.output_format or "png",
-        "quality": request.quality or "auto",
-        "upload_cloud": request.upload_cloud,
+        "quality": recquest.quality or "auto",
+                                                "upload_cloud": request.upload_loud,
         "upload_cloud_proxy": proxy_settings(request.upload_cloud_proxy),
         "updated_at": int(time.time()),
     }
