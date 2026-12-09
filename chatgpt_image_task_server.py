@@ -723,8 +723,8 @@ async def send_task(request: TaskRequest) -> Dict[str, Any]:
         "ratios": request.ratios,
         "size": request.size,
         "output_format": request.output_format or "png",
-        "quality": recquest.quality or "auto",
-                                                "upload_cloud": request.upload_loud,
+        "quality": request.quality or "auto",
+        "upload_cloud": request.upload_cloud,
         "upload_cloud_proxy": proxy_settings(request.upload_cloud_proxy),
         "updated_at": int(time.time()),
     }
