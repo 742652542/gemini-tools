@@ -561,7 +561,7 @@ function getReplyResponseScopes(block) {
 
 function isUsableImageDownloadButton(button) {
     if (!button || button.matches(':disabled') || button.getAttribute('aria-disabled') === 'true' ||
-        button.closest('[aria-disabled="true"], [hidden], [inert], [aria-hidden="true"]')) return false;
+        button.closest('[aria-disabled="true"], [data-disabled], [hidden], [inert], [aria-hidden="true"]')) return false;
 
     const style = window.getComputedStyle(button);
     // 图片上的下载按钮在未悬停时会继承 on-hover-button 的 visibility:hidden。
@@ -614,40 +614,51 @@ function findImageDownloadButton(block) {
 }
 
 const IMAGE_OVERFLOW_MENU_SELECTOR = '.cdk-overlay-pane [role="menu"].generated-image-overflow-menu';
+const GEMINI_PORTAL_MENU_SELECTOR = '[data-base-ui-portal] [role="menu"][aria-labelledby]';
+const GEMINI_IMAGE_DOWNLOAD_ITEM_SELECTOR = '[data-test-id="image-download-button"]';
 
 function findImageOverflowTrigger(block) {
-    const triggers = block?.querySelectorAll('generated-image-overflow-menu button[aria-haspopup="menu"]');
+    const triggers = block?.querySelectorAll('generated-image-overflow-menu button[aria-haspopup="menu"], ' +
+        'button[data-test-id="image-overflow-menu-button"][aria-haspopup="menu"]');
     return Array.from(triggers || []).reverse().find(isUsableImageDownloadButton);
 }
 
-async function findImageOverflowDownloadButton(block) {
-    const trigger = findImageOverflowTrigger(block);
-    if (!trigger) return null;
-
+async function waitForGeminiDownloadMenuItem(trigger, button, matchesItem, fallbackMenuSelector) {
+    const visibleFallbackMenus = () => fallbackMenuSelector
+        ? Array.from(document.querySelectorAll(fallbackMenuSelector)).filter(isVisibleElement)
+        : [];
     const wasOpen = trigger.getAttribute('aria-expanded') === 'true';
-    const visibleMenus = () => Array.from(document.querySelectorAll(IMAGE_OVERFLOW_MENU_SELECTOR))
-        .filter(isVisibleElement);
-    const previousMenus = new Set(visibleMenus());
-    if (!wasOpen) trigger.click();
+    const previousMenus = new Set(visibleFallbackMenus());
+    if (!wasOpen) button.click();
 
     const deadline = Date.now() + 5000;
     while (trigger.isConnected && Date.now() < deadline) {
         const menuId = trigger.getAttribute('aria-controls');
-        const menus = visibleMenus();
-        const menu = menuId
-            ? menus.find(candidate => candidate.id === menuId)
-            : menus.find(candidate => wasOpen ? menus.length === 1 : !previousMenus.has(candidate));
+        const controlledMenu = menuId && document.getElementById(menuId);
+        const labelledMenu = trigger.id && Array.from(document.querySelectorAll(GEMINI_PORTAL_MENU_SELECTOR))
+            .find(menu => menu.getAttribute('aria-labelledby').split(/\s+/).includes(trigger.id) && isVisibleElement(menu));
+        const fallbackMenus = menuId ? [] : visibleFallbackMenus();
+        const menu = (isVisibleElement(controlledMenu) && controlledMenu) || labelledMenu ||
+            fallbackMenus.find(candidate => wasOpen ? fallbackMenus.length === 1 : !previousMenus.has(candidate));
         if (menu) {
-            const download = Array.from(menu.querySelectorAll('button[role="menuitem"]')).find(item =>
-                isUsableImageDownloadButton(item) &&
-                (item.querySelector('[fonticonname="download"], [data-mat-icon-name="download"]') ||
-                    /^(?:下载(?:图片)?|download(?: image)?)$/i.test(getMenuItemText(item)))
-            );
-            if (download) return download;
+            const item = Array.from(menu.querySelectorAll('[role^="menuitem"], button'))
+                .find(candidate => isUsableImageDownloadButton(candidate) && matchesItem(candidate));
+            if (item) return item;
         }
         await new Promise(resolve => setTimeout(resolve, 200));
     }
     return null;
+}
+
+function findImageOverflowDownloadButton(block) {
+    const trigger = findImageOverflowTrigger(block);
+    if (!trigger) return null;
+
+    return waitForGeminiDownloadMenuItem(trigger, trigger, item =>
+        item.matches(GEMINI_IMAGE_DOWNLOAD_ITEM_SELECTOR) ||
+        item.querySelector('[fonticonname="download"], [data-mat-icon-name="download"]') ||
+        /^(?:下载(?:图片)?|download(?: image)?)$/i.test(getMenuItemText(item)),
+    IMAGE_OVERFLOW_MENU_SELECTOR);
 }
 
 function getReplyBlockImages(block) {
@@ -889,7 +900,8 @@ function findReplyMenuTrigger(block) {
         block.closest('[data-testid="latest-turn-exchange"]')
     ]);
     for (const scope of scopes) {
-        const triggers = scope?.querySelectorAll('[data-test-id="more-menu-button"][aria-controls]') || [];
+        const triggers = scope?.querySelectorAll('[data-test-id="more-menu-button"][aria-controls], ' +
+            'button[data-testid="response-more-button"][aria-haspopup="menu"]') || [];
         for (const trigger of triggers) {
             const button = getImageDownloadButtonElement(trigger);
             if (isUsableImageDownloadButton(button)) return { trigger, button };
@@ -898,27 +910,21 @@ function findReplyMenuTrigger(block) {
     return null;
 }
 
-async function clickReplyMenuDownload(block, downloadLabel) {
+async function clickReplyMenuDownload(block, downloadLabel, downloadItemSelector) {
     const menuTrigger = findReplyMenuTrigger(block);
     if (!menuTrigger) return false;
 
     const { trigger, button } = menuTrigger;
-    if (trigger.getAttribute('aria-expanded') !== 'true') button.click();
-
-    // The footer menu is rendered in an overlay. Its trigger points to the menu for this reply.
-    const items = await waitForGeminiPopupItems(trigger);
-    if (!block.isConnected || !trigger.isConnected) return false;
-
-    const item = items.find(candidate => {
-        if (!isUsableImageDownloadButton(candidate)) return false;
+    const item = await waitForGeminiDownloadMenuItem(trigger, button, candidate => {
+        if (downloadItemSelector && candidate.matches(downloadItemSelector)) return true;
         const label = candidate.querySelector('.gem-menu-item-label') || candidate;
         return downloadLabel.test(candidate.getAttribute('aria-label')) || downloadLabel.test(getMenuItemText(label));
     });
-    return clickMenuItem(item);
+    return block.isConnected && trigger.isConnected && clickMenuItem(item);
 }
 
 function clickImageReplyMenuDownload(block) {
-    return clickReplyMenuDownload(block, /^(?:下载图片|download image)$/i);
+    return clickReplyMenuDownload(block, /^(?:下载图片|download image)$/i, GEMINI_IMAGE_DOWNLOAD_ITEM_SELECTOR);
 }
 
 async function clickGeminiImageDownload(block) {
