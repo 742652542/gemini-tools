@@ -527,6 +527,7 @@ function ensureImageLoaded(img, timeoutMs = 30000) {
 
 const GEMINI_MODERN_RESPONSE_SELECTOR = '[data-test-id="model-response"][data-turn-status]';
 const GEMINI_MODERN_IMAGE_OUTPUT_SELECTOR = '[data-stream-block="assistant_boq_bard_application_ast_ImageGenerationOutput"]';
+const GEMINI_LEGACY_IMAGE_OUTPUT_SELECTOR = 'generated-image, .attachment-container.generated-images, single-image';
 
 const IMAGE_DOWNLOAD_BUTTON_SELECTORS = [
     'download-generated-image-button',
@@ -698,7 +699,7 @@ function getReplyBlockImages(block) {
     return images.filter((img, index, arr) => {
         if (arr.indexOf(img) !== index) return false;
         if (img.getAttribute('data-test-id') === 'uploaded-img') return false;
-        if (!img.closest('generated-image, .attachment-container.generated-images, single-image')) return false;
+        if (!img.closest(GEMINI_LEGACY_IMAGE_OUTPUT_SELECTOR)) return false;
         const src = img.src || img.getAttribute('data-src') || '';
         return src && !src.includes('data:image/gif;base64') && !src.includes('placeholder');
     });
@@ -738,30 +739,27 @@ function getLatestImageReplyBlock() {
     return block?.closest(GEMINI_MODERN_RESPONSE_SELECTOR) || block;
 }
 
-function isGeminiImageRefusal(block, text) {
-    const modern = block.matches(GEMINI_MODERN_RESPONSE_SELECTOR);
-    const settled = modern
-        ? block.getAttribute('data-turn-status') === 'settled'
-        : block.querySelector('.markdown[aria-busy="false"]');
-    if (!settled || (modern && block.querySelector(GEMINI_MODERN_IMAGE_OUTPUT_SELECTOR))) return false;
-    return /^我只会生成文本[，,]\s*你提出的问题超出了我的程序逻辑范畴[。.]?$/.test(text) ||
-        /第三方内容提供商的权益[^。]*无法生成你请求的图片/.test(text);
-}
-
 async function findLatestUsableReplyBlock(timeoutMs) {
     const startTime = Date.now();
     let latestNonEmptyBlock = null;
 
     while (Date.now() - startTime < timeoutMs) {
         const block = getLatestImageReplyBlock();
-        const isPending = block?.matches(GEMINI_MODERN_RESPONSE_SELECTOR)
-            ? block.getAttribute('data-turn-status') !== 'settled'
-            : block?.querySelector('.markdown[aria-busy="true"]');
-        if (block && !isPending) {
-            if (getReplyBlockImages(block).length > 0) return block;
-            const textContent = getReplyBlockText(block);
-            if (isGeminiImageRefusal(block, textContent)) return block;
-            if (textContent) latestNonEmptyBlock = block;
+        if (block) {
+            const modern = block.matches(GEMINI_MODERN_RESPONSE_SELECTOR);
+            const status = modern
+                ? block.getAttribute('data-turn-status')
+                : block.querySelector('.markdown[aria-busy]')?.getAttribute('aria-busy');
+            const isSettled = status === (modern ? 'settled' : 'false');
+            const isPending = modern ? !isSettled : status === 'true';
+            if (!isPending) {
+                if (getReplyBlockImages(block).length > 0) return block;
+                const imageOutputSelector = modern ? GEMINI_MODERN_IMAGE_OUTPUT_SELECTOR : GEMINI_LEGACY_IMAGE_OUTPUT_SELECTOR;
+                if (!block.querySelector(imageOutputSelector) && getReplyBlockText(block)) {
+                    if (isSettled) return block;
+                    latestNonEmptyBlock = block;
+                }
+            }
         }
 
         await new Promise(r => setTimeout(r, 1000));
