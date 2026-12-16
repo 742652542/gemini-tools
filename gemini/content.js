@@ -270,9 +270,9 @@ function waitForVideoReady(timeoutMs = 900000, previousReplyKeys, { turnId, chec
 }
 
 /**
- * 等待回答生成完成 (监听 DOM 按钮 - 适用于文本和图片)
+ * 等待文本回复完成（监听 DOM 按钮）。
  */
-function waitForReplyComplete(timeoutMs = 240000, previousImageReplies) {
+function waitForReplyComplete(timeoutMs = 240000) {
     return new Promise((resolve) => {
         console.log("⏳ [3/5] 监听回答生成中...");
         
@@ -280,8 +280,6 @@ function waitForReplyComplete(timeoutMs = 240000, previousImageReplies) {
         const startTime = Date.now();
 
         const observer = new MutationObserver(() => {
-            if (completeTextOnlyImageReply()) return;
-        
             // 生成中的按钮
             const generateBtn = document.querySelector('button[aria-label="Stop generating"]') || 
                 document.querySelector('button[aria-label="停止生成"]');    
@@ -308,10 +306,7 @@ function waitForReplyComplete(timeoutMs = 240000, previousImageReplies) {
                         imageDownloadBtn.getAttribute('aria-disabled') !== 'true' &&
                         !imageDownloadBtn.closest('[aria-disabled="true"]');
                         
-                    const hasNewImageMenu = previousImageReplies && lastBlock &&
-                        !previousImageReplies.has(lastBlock) && (findImageOverflowTrigger(lastBlock) ||
-                            (getReplyBlockImages(lastBlock).length > 0 && findReplyMenuTrigger(lastBlock)));
-                    if (isImageDownloadReady || hasNewImageMenu) {
+                    if (isImageDownloadReady) {
                         isComplete = true
                     }
                 }
@@ -345,18 +340,6 @@ function waitForReplyComplete(timeoutMs = 240000, previousImageReplies) {
             console.warn("⚠️ 等待回答超时");
             resolve(false);
         }, timeoutMs);
-
-        function completeTextOnlyImageReply() {
-            if (!previousImageReplies) return false;
-            const latest = getImageReplyBlocks().at(-1);
-            if (!latest || previousImageReplies.has(latest) || !isGeminiTextOnlyImageReply(latest)) return false;
-            observer.disconnect();
-            clearTimeout(timer);
-            resolve(true);
-            return true;
-        }
-
-        completeTextOnlyImageReply();
     });
 }
 
@@ -738,12 +721,10 @@ function getModernReplyBlocks() {
     return Array.from(document.querySelectorAll(GEMINI_MODERN_RESPONSE_SELECTOR));
 }
 
-function getImageReplyBlocks(modernOnly = false) {
-    if (!modernOnly) {
-        const legacyReplies = document.querySelectorAll('message-content');
-        if (legacyReplies.length) return Array.from(legacyReplies);
-    }
-    return getModernReplyBlocks();
+function getLatestImageReplyBlock() {
+    const blocks = document.querySelectorAll(`${GEMINI_MODERN_RESPONSE_SELECTOR}, message-content`);
+    const block = blocks[blocks.length - 1];
+    return block?.closest(GEMINI_MODERN_RESPONSE_SELECTOR) || block;
 }
 
 function isGeminiImageRefusal(block, text) {
@@ -756,26 +737,20 @@ function isGeminiImageRefusal(block, text) {
         /第三方内容提供商的权益[^。]*无法生成你请求的图片/.test(text);
 }
 
-async function findLatestUsableReplyBlock(timeoutMs = 60000, previousReplies, modernOnly = false) {
+async function findLatestUsableReplyBlock(timeoutMs) {
     const startTime = Date.now();
     let latestNonEmptyBlock = null;
 
     while (Date.now() - startTime < timeoutMs) {
-        const responseBlocks = getImageReplyBlocks(modernOnly).reverse()
-            .filter(block => !previousReplies?.has(block));
-
-        for (const block of responseBlocks) {
-            if (block.matches(GEMINI_MODERN_RESPONSE_SELECTOR) && block.getAttribute('data-turn-status') !== 'settled') continue;
-            const images = getReplyBlockImages(block);
+        const block = getLatestImageReplyBlock();
+        const isPending = block?.matches(GEMINI_MODERN_RESPONSE_SELECTOR)
+            ? block.getAttribute('data-turn-status') !== 'settled'
+            : block?.querySelector('.markdown[aria-busy="true"]');
+        if (block && !isPending) {
+            if (getReplyBlockImages(block).length > 0) return block;
             const textContent = getReplyBlockText(block);
-
-            if (images.length > 0 || (block === responseBlocks[0] && isGeminiImageRefusal(block, textContent))) {
-                return block;
-            }
-
-            if (!latestNonEmptyBlock && textContent) {
-                latestNonEmptyBlock = block;
-            }
+            if (isGeminiImageRefusal(block, textContent)) return block;
+            if (textContent) latestNonEmptyBlock = block;
         }
 
         await new Promise(r => setTimeout(r, 1000));
@@ -784,26 +759,8 @@ async function findLatestUsableReplyBlock(timeoutMs = 60000, previousReplies, mo
     return latestNonEmptyBlock;
 }
 
-function findLatestImageReplyBlock(modernOnly = false, previousReplies) {
-    return getImageReplyBlocks(modernOnly).reverse()
-        .find(block => !previousReplies?.has(block) && getReplyBlockImages(block).length > 0) || null;
-}
-
-async function getLatestReplyImages(task_id, { timeoutMs = 180000, previousReplies, modernOnly = false } = {}) {
-    await new Promise(r => setTimeout(r, 1000)); // 基础缓冲
-
-    const responseBlocks = getImageReplyBlocks(modernOnly);
-    if (!previousReplies && responseBlocks.length === 0){
-        const container = document.querySelectorAll("response-container");
-        if (container.length === 0) {
-            console.log("对话窗口丢失了。");
-            return { status: 'error', data: '对话窗口丢失了。' };
-        }
-        console.log("未找到回答");
-        return { status: 'error', data: '未找到回答' };
-    } 
-
-    const lastBlock = await findLatestUsableReplyBlock(timeoutMs, previousReplies, modernOnly);
+async function getLatestReplyImages(timeoutMs = 240000) {
+    const lastBlock = await findLatestUsableReplyBlock(timeoutMs);
     if (!lastBlock) {
         console.log("未找到有效回答");
         return { status: 'error', data: '未找到有效回答' };
@@ -1019,7 +976,7 @@ function retryGeminiDownload(taskId, action, clickDownload) {
     });
 }
 
-async function downloadImage(task_id, modernOnly = false, previousReplies) {
+async function downloadImage(task_id) {
     console.log("开始下载图片...");
     await new Promise(resolve => setTimeout(resolve, 1000));
 
@@ -1041,8 +998,7 @@ async function downloadImage(task_id, modernOnly = false, previousReplies) {
             if (closingNotice && !await waitForDownloadNoticeToClose(closingNotice)) return false;
         }
 
-        const reply = findLatestImageReplyBlock(modernOnly, previousReplies);
-        return clickGeminiImageDownload(reply);
+        return clickGeminiImageDownload(getLatestImageReplyBlock());
     });
 }
 
@@ -1748,9 +1704,6 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
     let urlId = null;
     let taskCompletionSent = false;
     let uploadResults = [];
-    let modernImageFlow = false;
-    let waitForNewImage = false;
-    let previousReplies;
     let previousVideoReplyKeys;
     let checkBlankReply;
     if (action === "generate_video") activeVideoReplyTasks.add(task_id);
@@ -1799,14 +1752,11 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             // 额外缓冲：Gemini 前端渲染缩略图需要时间
             await new Promise(r => setTimeout(r, 5000));
             const usesModernComposer = Boolean(document.querySelector('[data-chat-composer-dock] [data-test-id="prompt-input"]'));
-            modernImageFlow = action === "generate_image" && usesModernComposer;
             if (action === "generate_image" && ratios) await selectGeminiImageAspectRatio(ratios);
             if (action === "generate_video" && usesModernComposer) {
                 previousVideoReplyKeys = new Set(getModernReplyBlocks().map(getModernVideoReplyKey));
                 checkBlankReply = watchForBlankVideoReply(task_id, getLatestGeminiVideoTurn()?.id, localTest);
             }
-            waitForNewImage = action === "generate_image" && (localTest || modernImageFlow);
-            previousReplies = action === "generate_image" ? new Set(getImageReplyBlocks(modernImageFlow)) : undefined;
             await sendPrompt(text);
             checkBlankReply?.();
 
@@ -1814,16 +1764,16 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             console.log(`3/5 等待回答... [Action: ${action}]`);
             if(log) log.innerText = "3/5 等待回答...";
 
-            // 缓冲：让 Stop 按钮先出现
-            await new Promise(r => setTimeout(r, 3000));
+            // 文本和视频监听依赖生成状态，图片流程直接检查本轮回复。
+            if (action !== "generate_image") await new Promise(r => setTimeout(r, 3000));
 
         }
 
-        let is_finnal = false;
-        
         let return_data = null;
         let return_message = null;
+        let imageResult;
         let videoReplyKey;
+        let replyComplete = true;
 
         if (action === "generate_video") {
             // 视频需要使用超长、定制的监控逻辑 (15分钟)
@@ -1836,13 +1786,14 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
             } else if (videoResult.status === 'timeout') {
                 throw new Error("任务超时 (视频生成等待超过 15 分钟)");
             } else if (videoResult.status === 'success') {
-                is_finnal = true;
                 return_data = videoResult.data;
                 videoReplyKey = videoResult.replyKey;
             }
-        } else if (!waitForNewImage) {
-            // 旧版图片和文本使用常规监听
-            is_finnal = await waitForReplyComplete(undefined, previousReplies);
+        } else if (action === "generate_image") {
+            if (log) log.innerText = "正在等待 Gemini 生成图片…";
+            imageResult = await getLatestReplyImages();
+        } else {
+            replyComplete = await waitForReplyComplete();
         }
 
         const currentUrl = window.location.href;
@@ -1851,17 +1802,15 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
            urlId = appMatch[1];
            console.log(`🔗 提取到对话 URL ID: ${urlId}`);
         }
-        if (!is_finnal && !waitForNewImage) throw new Error("任务超时 (生成等待失败)");
+        if (!replyComplete) throw new Error("任务超时 (生成等待失败)");
 
         // ==========================================
         // 2. 抓取结果
         // ==========================================
         console.log("4/5 处理结果...");
-        if (log) log.innerText = waitForNewImage ? "正在等待 Gemini 生成图片…" : "4/5 处理结果...";
+        if (log) log.innerText = "4/5 处理结果...";
         
         if (action === "generate_image") {
-            const imageResult = await getLatestReplyImages(task_id,
-                waitForNewImage ? { previousReplies, modernOnly: modernImageFlow } : undefined);
             if (imageResult.status === "error") {
                 throw new Error(imageResult.data || "show-生成图片失败,请重试。"); // 直接抛出错误文字
             } else if (imageResult.status === "success") {
@@ -1919,7 +1868,7 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
         // interceptor has been armed and Gemini's action has been clicked.
         if (action === "generate_image") {
             if (log) log.innerText = "📥 正在触发图片下载...";
-            if (!await downloadImage(task_id, modernImageFlow, previousReplies)) {
+            if (!await downloadImage(task_id)) {
                 throw new Error("未能触发图片下载按钮");
             }
         } else if (action === "generate_video") {
