@@ -212,6 +212,7 @@ function waitForVideoReady(timeoutMs = 900000, previousReplyKeys, { turnId, chec
         const startTime = Date.now();
         let settled = false;
         let lastLoggedStatus = "";
+        let acceptedConsentDialog;
         const clearWellbeingNotice = createWellbeingNoticeDismissal();
         let clearingWellbeingNotice = false;
 
@@ -225,6 +226,18 @@ function waitForVideoReady(timeoutMs = 900000, previousReplyKeys, { turnId, chec
         };
 
         const check = () => {
+            const consentDialog = document.querySelector('[data-test-id="video-upload-consent-dialog-root"]');
+            if (isVisibleElement(consentDialog)) {
+                const agree = consentDialog.querySelector('[data-test-id="video-upload-consent-dialog-agree-button"] button');
+                if (consentDialog !== acceptedConsentDialog && isUsableImageDownloadButton(agree)) {
+                    acceptedConsentDialog = consentDialog;
+                    agree.click();
+                    console.log('已点击「同意」，继续视频创作');
+                }
+                return;
+            }
+            acceptedConsentDialog = null;
+
             const result = previousReplyKeys
                 ? inspectModernVideoState(startTime, previousReplyKeys, turnId)
                 : inspectVideoState(startTime);
