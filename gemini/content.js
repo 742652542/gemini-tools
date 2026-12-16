@@ -746,12 +746,14 @@ function getImageReplyBlocks(modernOnly = false) {
     return getModernReplyBlocks();
 }
 
-function isGeminiTextOnlyImageReply(block) {
-    const settled = block.matches(GEMINI_MODERN_RESPONSE_SELECTOR)
+function isGeminiImageRefusal(block, text) {
+    const modern = block.matches(GEMINI_MODERN_RESPONSE_SELECTOR);
+    const settled = modern
         ? block.getAttribute('data-turn-status') === 'settled'
         : block.querySelector('.markdown[aria-busy="false"]');
-    return Boolean(settled) &&
-        /^我只会生成文本[，,]\s*你提出的问题超出了我的程序逻辑范畴[。.]?$/.test(getReplyBlockText(block));
+    if (!settled || (modern && block.querySelector(GEMINI_MODERN_IMAGE_OUTPUT_SELECTOR))) return false;
+    return /^我只会生成文本[，,]\s*你提出的问题超出了我的程序逻辑范畴[。.]?$/.test(text) ||
+        /第三方内容提供商的权益[^。]*无法生成你请求的图片/.test(text);
 }
 
 async function findLatestUsableReplyBlock(timeoutMs = 60000, previousReplies, modernOnly = false) {
@@ -767,7 +769,7 @@ async function findLatestUsableReplyBlock(timeoutMs = 60000, previousReplies, mo
             const images = getReplyBlockImages(block);
             const textContent = getReplyBlockText(block);
 
-            if (images.length > 0 || (block === responseBlocks[0] && isGeminiTextOnlyImageReply(block))) {
+            if (images.length > 0 || (block === responseBlocks[0] && isGeminiImageRefusal(block, textContent))) {
                 return block;
             }
 
@@ -1930,9 +1932,10 @@ async function typeAndSend(text = "根据图片，生成一张有年代感的图
         if(log) log.innerText = "✅ 完成! 任务ID: " + task_id;
     } catch (err) {
         console.error("❌ 任务失败:", err);
-        if(log) log.innerText = "❌ 错误: " + err.message;
+        const displayMessage = err.message.replace(/^show-/, '');
+        if(log) log.innerText = "❌ 错误: " + displayMessage;
 
-        if (localTest) throw err;
+        if (localTest) throw new Error(displayMessage, { cause: err });
 
         // task_completed above already carries the generated result. Do not
         // send a second, contradictory completion message if its download
